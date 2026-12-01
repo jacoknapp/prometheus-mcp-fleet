@@ -4,7 +4,7 @@
 # Weekly CVE rebuild.
 #
 # Takes the latest published release tag, rebuilds BOTH images from that exact,
-# unchanged source onto freshly pulled base images, and publishes the result as
+# unchanged source onto a freshly resolved, signature-verified runtime base, and publishes the result as
 # `X.Y.Z-build.N`. The Go source does not change, the base layer does; that is
 # the whole point. SOURCE_DATE_EPOCH is still the original tag's commit time, so
 # the compiled binary inside the new image is byte-identical to the one in
@@ -49,6 +49,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  RUNTIME_BASE: gcr.io/distroless/static-debian12:nonroot
   IMAGE_NAMESPACE: ghcr.io/${{ github.repository }}
   # QEMU emulator image, pinned by digest and pre-pulled with backoff before
   # setup-qemu-action runs. See the pre-pull step for why.
@@ -72,6 +73,7 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       source_date_epoch: ${{ steps.plan.outputs.source_date_epoch }}
       build_tag: ${{ steps.plan.outputs.build_tag }}
+      runtime_digest: ${{ steps.runtime.outputs.digest }}
     steps:
       # See the note in release.yml about tuning these allow-lists: a blocked
       # connection fails loudly and names the host. Never "fix" it by reverting
@@ -82,18 +84,40 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
+            gcr.io:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
             github.com:443
             *.githubusercontent.com:443
             objects.githubusercontent.com:443
             pkg-containers.githubusercontent.com:443
             raw.githubusercontent.com:443
             release-assets.githubusercontent.com:443
+            storage.googleapis.com:443
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Resolve and verify the runtime base once
+        id: runtime
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "${RUNTIME_BASE}" --format '{{.Manifest.Digest}}')"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::invalid runtime base digest"
+            exit 1
+          fi
+          cosign verify "${RUNTIME_BASE%:*}@${digest}" \
+            --certificate-oidc-issuer https://accounts.google.com \
+            --certificate-identity keyless@distroless.iam.gserviceaccount.com >/dev/null
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+          printf 'Verified runtime base: %s@%s\n' "${RUNTIME_BASE}" "${digest}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Resolve
         id: plan
@@ -113,35 +137,45 @@ jobs:
             echo "::error::no published release to rebuild. Cut a release first."
             exit 1
           fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected a release tag in the form vX.Y.Z"
+            exit 1
+          fi
           if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "::error::tag ${tag} does not exist in this repository"
             exit 1
           fi
 
           version="${tag#v}"
-          commit="$(git rev-list -n 1 "${tag}")"
-          epoch="$(git log -1 --pretty=%ct "${tag}")"
+          commit="$(git rev-list -n 1 "refs/tags/${tag}")"
+          epoch="$(git log -1 --pretty=%ct "${commit}")"
 
-          # Next build number: max existing N for this version, plus one. If the
-          # packages API is unavailable (first ever rebuild, or a permissions
-          # change) fall back to 1 rather than guessing high.
+          # Number across both packages. Do not guess after API failure or
+          # overwrite a tag after an interrupted partial publication.
+          existing=""
+          for component in hub spoke; do
+            tags="$(gh api --paginate \
+              "/users/${GITHUB_REPOSITORY_OWNER}/packages/container/prometheus-mcp-fleet%2F${component}/versions" \
+              --jq '.[].metadata.container.tags[]')"
+            existing="$(printf '%s\n%s\n' "${existing}" "${tags}")"
+          done
           n="${INPUT_BUILD_NUMBER}"
+          prefix="${version}-build."
           if [ -z "${n}" ]; then
-            existing="$(gh api --paginate \
-              "/users/${GITHUB_REPOSITORY_OWNER}/packages/container/prometheus-mcp-fleet%2Fhub/versions" \
-              --jq '.[].metadata.container.tags[]' 2>/dev/null || true)"
-            n="$(printf '%s\n' "${existing}" \
-              | sed -n "s/^${version}-build\.\([0-9][0-9]*\)$/\1/p" \
+            last="$(printf '%s\n' "${existing}" | awk -v prefix="${prefix}" \
+              'index($0, prefix) == 1 { n=substr($0, length(prefix)+1); if (n ~ /^[1-9][0-9]*$/) print n }' \
               | sort -n | tail -1)"
-            if [ -z "${n}" ]; then n=0; fi
-            n=$(( n + 1 ))
+            n=$(( ${last:-0} + 1 ))
           fi
-          case "${n}" in
-            [0-9]*) : ;;
-            *) echo "::error::build number '${n}' is not numeric"; exit 1 ;;
-          esac
-
-          build_tag="${version}-build.${n}"
+          if [[ ! "${n}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::build number must be a positive integer"
+            exit 1
+          fi
+          build_tag="${prefix}${n}"
+          if grep -Fxq "${build_tag}" <<< "${existing}"; then
+            echo "::error::${build_tag} already exists for hub or spoke"
+            exit 1
+          fi
 
           {
             echo "tag=${tag}"
@@ -165,17 +199,15 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   # ---------------------------------------------------------------------------
-  # Rebuild, scan, publish, attest, sign.
+  # Both scan legs must pass before either publish leg starts.
   # ---------------------------------------------------------------------------
-  rebuild:
-    name: rebuild ${{ matrix.component }}
+  scan:
+    name: scan ${{ matrix.component }}
     needs: [plan]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -183,7 +215,8 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.component }}
     steps:
-      - name: Harden the runner
+      - &harden_rebuild
+        name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: block
@@ -210,71 +243,54 @@ jobs:
             toolbox-data.anchore.io:443
             tuf-repo-cdn.sigstore.dev:443
 
-      # Check out the RELEASE TAG, not main. Rebuilding main would be building
+      # Check out the commit resolved from the RELEASE TAG, not main. Rebuilding main would be building
       # different software and calling it a patch of the old one.
-      - name: Checkout the released source
+      - &released_source
+        name: Checkout the released source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.tag }}
+          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
 
-      # setup-qemu-action pulls tonistiigi/binfmt, which by default comes from
-      # Docker Hub. That fetch failed the v0.1.0 release outright ("error
-      # pulling image configuration: download failed after attempts=6 ...
-      # connection refused") with nothing wrong in the tree, so nothing in this
-      # pipeline pulls from Docker Hub any more: the emulator and the Go
-      # toolchain both come from mirror.gcr.io, and docker.io is no longer on
-      # the egress allowlist above. The mirror serves the identical digest, so
-      # this is the same image by content address, not a substitute.
-      #
-      # It is still pinned by digest, for the reason the base images are: an
-      # emulator that changes silently underneath a build advertised as
-      # reproducible makes that claim untrue. The retry covers a registry blip.
-      - name: Pre-pull binfmt (retry on registry flake)
+      # Rewrite only the runtime FROM in a copy, so prior release tags still
+      # work and the Go builder/source remain exactly as tagged.
+      - &pin_runtime
+        name: Pin the verified runtime in the release Dockerfile
         env:
-          BINFMT: ${{ env.BINFMT_IMAGE }}
+          RUNTIME_DIGEST: ${{ needs.plan.outputs.runtime_digest }}
         run: |
-          set -uo pipefail
-          for attempt in 1 2 3 4 5; do
-            if docker pull "${BINFMT}"; then
-              exit 0
-            fi
-            echo "binfmt pull failed (attempt ${attempt}); retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
-          done
-          echo "::error::could not pull ${BINFMT} after 5 attempts"
-          exit 1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          image: ${{ env.BINFMT_IMAGE }}
+          set -euo pipefail
+          [[ "${RUNTIME_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          pattern='^FROM gcr\.io/distroless/static-debian12:nonroot@sha256:[0-9a-f]{64}$'
+          if [ "$(grep -Ec "${pattern}" Dockerfile)" != 1 ]; then
+            echo "::error::expected exactly one supported pinned runtime FROM in the released Dockerfile"
+            exit 1
+          fi
+          sed -E "s|${pattern}|FROM ${RUNTIME_BASE}@${RUNTIME_DIGEST}|" Dockerfile > "${RUNNER_TEMP}/weekly.Dockerfile"
 
       # Buildx boots a BuildKit container, which by default comes from Docker
       # Hub -- the same dependency the emulator had, and it failed the release
       # the same way. Pinned to the mirror by digest for the same reasons.
-      - name: Set up Buildx
+      - &setup_buildx
+        name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
-      - name: Log in to GHCR
+      - &ghcr_login
+        name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # `--pull` plus no cache is the entire point: the base image must be
-      # re-resolved and re-fetched, otherwise this is a very slow no-op.
+      # The plan selected a single immutable upstream base for both jobs.
       - name: Rebuild amd64 image for scanning
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: ./Dockerfile
+          file: ${{ runner.temp }}/weekly.Dockerfile
           platforms: linux/amd64
           push: false
           load: true
@@ -390,18 +406,86 @@ jobs:
             failed=1
           fi
           if [ -n "${fixable}" ]; then
-            echo "::error::${COMPONENT}: a fresh base image still carries fixable HIGH/CRITICAL vulnerabilities. The rebuild did not achieve its purpose; bump the base image digest in the Dockerfile."
+            echo "::error::${COMPONENT}: the verified upstream runtime still carries fixable HIGH/CRITICAL vulnerabilities. No rebuild will publish until that runtime is clean."
             printf '%s\n' "${fixable}"
             failed=1
           fi
           exit "${failed}"
+
+      - name: Upload scan reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-reports-${{ matrix.component }}
+          path: |
+            trivy-${{ matrix.component }}.json
+            grype-${{ matrix.component }}.json
+            unfixable-${{ matrix.component }}.tsv
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: publish ${{ matrix.component }}
+    needs: [plan, scan]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [hub, spoke]
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+    steps:
+      - *harden_rebuild
+      - *released_source
+      - *pin_runtime
+      # setup-qemu-action pulls tonistiigi/binfmt, which by default comes from
+      # Docker Hub. That fetch failed the v0.1.0 release outright ("error
+      # pulling image configuration: download failed after attempts=6 ...
+      # connection refused") with nothing wrong in the tree, so nothing in this
+      # pipeline pulls from Docker Hub any more: the emulator and the Go
+      # toolchain both come from mirror.gcr.io, and docker.io is no longer on
+      # the egress allowlist above. The mirror serves the identical digest, so
+      # this is the same image by content address, not a substitute.
+      #
+      # It is still pinned by digest, for the reason the base images are: an
+      # emulator that changes silently underneath a build advertised as
+      # reproducible makes that claim untrue. The retry covers a registry blip.
+      - name: Pre-pull binfmt (retry on registry flake)
+        env:
+          BINFMT: ${{ env.BINFMT_IMAGE }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3 4 5; do
+            if docker pull "${BINFMT}"; then
+              exit 0
+            fi
+            echo "binfmt pull failed (attempt ${attempt}); retrying in $((attempt * 10))s"
+            sleep $((attempt * 10))
+          done
+          echo "::error::could not pull ${BINFMT} after 5 attempts"
+          exit 1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: ${{ env.BINFMT_IMAGE }}
+
+      - *setup_buildx
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - *ghcr_login
 
       - name: Rebuild and push multi-arch image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: ./Dockerfile
+          file: ${{ runner.temp }}/weekly.Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
@@ -414,7 +498,8 @@ jobs:
             org.opencontainers.image.version=${{ needs.plan.outputs.build_tag }}
             org.opencontainers.image.revision=${{ needs.plan.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.base.name=gcr.io/distroless/static-debian12:nonroot
+            org.opencontainers.image.base.name=${{ env.RUNTIME_BASE }}
+            org.opencontainers.image.base.digest=${{ needs.plan.outputs.runtime_digest }}
           build-args: |
             COMPONENT=${{ matrix.component }}
             VERSION=${{ needs.plan.outputs.version }}
@@ -465,24 +550,12 @@ jobs:
             echo "\`\`\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Upload scan reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: scan-reports-${{ matrix.component }}
-          path: |
-            trivy-${{ matrix.component }}.json
-            grype-${{ matrix.component }}.json
-            unfixable-${{ matrix.component }}.tsv
-          if-no-files-found: warn
-          retention-days: 30
-
   # ---------------------------------------------------------------------------
   # Track unfixable CVEs in a single, continuously updated issue.
   # ---------------------------------------------------------------------------
   cve-issue:
     name: track unfixable CVEs
-    needs: [plan, rebuild]
+    needs: [plan, scan, publish]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
@@ -540,7 +613,7 @@ jobs:
           echo "has_findings=true" >> "${GITHUB_OUTPUT}"
           {
             echo "body<<PMF_EOF"
-            echo "The weekly rebuild of \`${SOURCE_TAG}\` (published as \`${BUILD_TAG}\`)"
+            echo "The weekly rebuild of \`${SOURCE_TAG}\` (planned as \`${BUILD_TAG}\`)"
             echo "found HIGH/CRITICAL vulnerabilities with **no upstream fix available**."
             echo "Rebuilding cannot clear these; they need a base image change, a"
             echo "dependency swap, or an accepted-risk decision recorded here."
@@ -602,9 +675,3 @@ jobs:
               labels: ['security', 'supply-chain'],
             });
             core.info(`opened issue #${created.data.number}`);
-
-      - name: Fail if a rebuild leg failed
-        if: needs.rebuild.result != 'success'
-        run: |
-          echo "::error::the rebuild job reported '${{ needs.rebuild.result }}'"
-          exit 1

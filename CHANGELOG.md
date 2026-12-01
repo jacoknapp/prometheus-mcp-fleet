@@ -12,6 +12,18 @@ lockstep. The exception is called out where it happens: 0.10.0's `renew-v2`
 is a hard cut on the renewal proof alone, with existing tunnels unaffected
 and `--renew-grace` covering spokes that upgrade late.
 
+## [0.10.6] - 2026-12-01
+
+### Security
+
+- Update golang.org/x/net to v0.62.0 to clear CVE-2026-78661 in hub and spoke.
+
+### Fixed
+
+- Weekly rebuilds now resolve and verify the upstream distroless runtime digest
+  once, then use it for both scanning and publishing. A fixable finding in
+  either component blocks publishing for both; normal release tags do not move.
+
 ## [0.10.5] - 2026-10-20
 
 ### Security
