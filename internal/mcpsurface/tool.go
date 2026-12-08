@@ -180,10 +180,9 @@ func adaptRequest(name string, req *mcp.CallToolRequest) *Request {
 	return r
 }
 
-// PrincipalOf recovers the principal [PrincipalVerifier] stored in an
-// auth.TokenInfo Extra map. It returns nil when the map is absent or carries
-// something else, so a caller that forgot to wire [PrincipalVerifier] gets a
-// clean authorization denial rather than a panic.
+// PrincipalOf recovers the verified principal from an auth.TokenInfo Extra
+// map. A missing or incorrectly typed principal yields nil so callers can
+// deny authorization.
 func PrincipalOf(extra map[string]any) *fleet.Principal {
 	p, _ := extra[PrincipalExtraKey].(*fleet.Principal)
 	return p

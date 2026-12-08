@@ -82,6 +82,11 @@ func newTestCA(t *testing.T) *testCA {
 // from.
 func (c *testCA) issue(t *testing.T, clusterID string) tls.Certificate {
 	t.Helper()
+	return c.issueWith(t, clusterID, nil)
+}
+
+func (c *testCA) issueWith(t *testing.T, clusterID string, customize func(*x509.Certificate)) tls.Certificate {
+	t.Helper()
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -99,6 +104,9 @@ func (c *testCA) issue(t *testing.T, clusterID string) tls.Certificate {
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:         []*url.URL{{Scheme: "pmf", Host: trustDomain, Path: "/spoke/" + clusterID}},
+	}
+	if customize != nil {
+		customize(tmpl)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, &key.PublicKey, c.key)
 	if err != nil {
@@ -157,6 +165,11 @@ type harness struct {
 // server is built; Verify and Logger are already set.
 func newHarness(t *testing.T, mutate func(*ServerConfig)) *harness {
 	t.Helper()
+	return newHarnessServing(t, mutate, nil)
+}
+
+func newHarnessServing(t *testing.T, mutate func(*ServerConfig), handler tunnel.SessionHandlerFunc) *harness {
+	t.Helper()
 
 	ca := newTestCA(t)
 	// Keepalive is deliberately slack here. The conformance suite runs many
@@ -178,6 +191,11 @@ func newHarness(t *testing.T, mutate func(*ServerConfig)) *harness {
 		t.Fatalf("NewServer: %v", err)
 	}
 
+	return serveHarness(t, ca, srv, handler)
+}
+
+func serveHarness(t *testing.T, ca *testCA, srv *Server, handler tunnel.SessionHandlerFunc) *harness {
+	t.Helper()
 	mux := http.NewServeMux()
 	mux.Handle(DefaultPath, srv.Handler())
 	ts := httptest.NewServer(mux)
@@ -190,13 +208,13 @@ func newHarness(t *testing.T, mutate func(*ServerConfig)) *harness {
 		sessions: make(chan tunnel.Session, 4),
 		serveErr: make(chan error, 1),
 	}
-	go func() {
-		h.serveErr <- srv.Listener().Serve(ctx, tunnel.SessionHandlerFunc(
-			func(_ context.Context, s tunnel.Session) (func(), error) {
-				h.sessions <- s
-				return nil, nil
-			}))
-	}()
+	if handler == nil {
+		handler = func(_ context.Context, s tunnel.Session) (func(), error) {
+			h.sessions <- s
+			return nil, nil
+		}
+	}
+	go func() { h.serveErr <- srv.Listener().Serve(ctx, handler) }()
 
 	t.Cleanup(func() {
 		cancel()

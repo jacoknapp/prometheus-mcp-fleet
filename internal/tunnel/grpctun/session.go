@@ -57,8 +57,8 @@ func (s *session) Identity() tunnel.Identity { return s.identity }
 
 // Generation implements tunnel.Session.
 //
-// The value is the spoke's process start time in Unix nanoseconds, as reported
-// in ClusterFacts.started_at_unix_nano. The wire protocol only carries it
+// The spoke reports its credential generation in the original
+// ClusterFacts.started_at_unix_nano field. The wire protocol only carries it
 // inside a full Describe payload, so:
 //
 //   - before the first successful Describe, Generation returns 0;

@@ -9,7 +9,7 @@
 # what makes the weekly CVE rebuild verifiable rather than a leap of faith.
 
 # ---- build -----------------------------------------------------------------
-FROM mirror.gcr.io/library/golang:1.27-bookworm@sha256:5c3e9b43cfd3bb95c7937462e29d87ada57b481a96fa23ad0eb61778d7a00110 AS build
+FROM mirror.gcr.io/library/golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 
 ARG COMPONENT
 ARG VERSION=dev

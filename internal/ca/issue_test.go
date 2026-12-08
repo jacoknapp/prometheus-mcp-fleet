@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/certproof"
 )
 
 func TestSpokeURI(t *testing.T) {
@@ -334,5 +336,45 @@ func TestIssueClampsToCAExpiryAndRefusesAfterIt(t *testing.T) {
 	clock.Advance(24 * time.Hour)
 	if _, _, err := c.IssueSpokeFromCSR(csrDER, "prod"); !errors.Is(err, ErrCAExpired) {
 		t.Errorf("issuance after CA expiry: got %v, want ErrCAExpired", err)
+	}
+}
+
+func TestRenewSpokeRequiresPredecessor(t *testing.T) {
+	t.Parallel()
+	authority := mustCA(t, Options{})
+	csr, _ := simpleCSR(t)
+	if _, _, err := authority.RenewSpokeFromCSR(csr, "prod", nil); err == nil {
+		t.Fatal("issued a renewal with a missing predecessor")
+	}
+}
+
+func TestRenewSpokeUsesOnlyVerifiedPredecessor(t *testing.T) {
+	t.Parallel()
+	authority := mustCA(t, Options{})
+	original := issuedSpokeCert(t, authority, "prod")
+	other := issuedSpokeCert(t, authority, "other")
+	requested, err := certproof.PredecessorExtension(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		ExtraExtensions: []pkix.Extension{requested},
+	}, newKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, first, err := authority.IssueSpokeFromCSR(csr, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := certproof.RenewalPredecessor(first); ok {
+		t.Fatal("enrollment copied a CSR's predecessor extension")
+	}
+	_, fresh, err := authority.RenewSpokeFromCSR(csr, "prod", original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, until, ok := certproof.RenewalPredecessor(fresh); !ok || got != SerialHex(original.SerialNumber) || !until.Equal(original.NotAfter) {
+		t.Fatalf("signed predecessor = (%s, %v, %v), want issuing credential", got, until, ok)
 	}
 }

@@ -298,6 +298,10 @@ func (s *Store) read(ctx context.Context) (*store.State, error) {
 // immediately: retrying "this enrollment token is already used" against a
 // fresher read would only produce the same answer.
 func (s *Store) mutate(ctx context.Context, fn func(*store.State) (bool, error)) error {
+	return s.mutateWithFreshRead(ctx, false, fn)
+}
+
+func (s *Store) mutateWithFreshRead(ctx context.Context, fresh bool, fn func(*store.State) (bool, error)) error {
 	s.mu.Lock()
 	closed := s.closed
 	s.mu.Unlock()
@@ -305,7 +309,7 @@ func (s *Store) mutate(ctx context.Context, fn func(*store.State) (bool, error))
 		return err
 	}
 	for attempt := range s.maxAttempts {
-		sec, err := s.load(ctx, attempt > 0)
+		sec, err := s.load(ctx, fresh || attempt > 0)
 		if err != nil {
 			return err
 		}
@@ -413,12 +417,12 @@ func (s *Store) ReplaceKey(ctx context.Context, fresh *fleet.Key, oldKID, reason
 }
 
 // Prune implements store.Store.
-func (s *Store) Prune(ctx context.Context, retain time.Duration) (store.PruneResult, error) {
+func (s *Store) Prune(ctx context.Context, auditRetention, renewGrace time.Duration) (store.PruneResult, error) {
 	var res store.PruneResult
 	err := s.mutate(ctx, func(st *store.State) (bool, error) {
 		var changed bool
 		var perr error
-		res, changed, perr = st.Prune(s.now(), retain)
+		res, changed, perr = st.Prune(s.now(), auditRetention, renewGrace)
 		return changed, perr
 	})
 	if err != nil {
@@ -461,6 +465,22 @@ func (s *Store) BurnEnrollment(ctx context.Context, kid, certSerial string, at t
 // RevokeCert implements store.Store.
 func (s *Store) RevokeCert(ctx context.Context, rc store.RevokedCert) error {
 	return s.mutate(ctx, func(st *store.State) (bool, error) { return st.RevokeCert(rc, s.now) })
+}
+
+// ConfirmRenewal implements store.Store.
+func (s *Store) ConfirmRenewal(ctx context.Context, replacement string, previous store.RevokedCert) (store.RevokedCert, error) {
+	var recorded store.RevokedCert
+	// An idempotent confirmation has no conditional write, so it needs a
+	// fresh read to observe any administrator revocation of either serial.
+	err := s.mutateWithFreshRead(ctx, true, func(st *store.State) (bool, error) {
+		changed, err := st.ConfirmRenewal(replacement, previous, s.now)
+		recorded = st.RevokedCerts[previous.Serial]
+		return changed, err
+	})
+	if err != nil {
+		return store.RevokedCert{}, err
+	}
+	return recorded, nil
 }
 
 // ListRevokedCerts implements store.Store.

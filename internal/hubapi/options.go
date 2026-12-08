@@ -93,6 +93,9 @@ type AdminStore interface {
 	BurnEnrollment(ctx context.Context, kid, certSerial string, at time.Time) (*fleet.Key, error)
 	// RevokeCert adds or replaces a certificate revocation entry.
 	RevokeCert(ctx context.Context, rc RevokedCert) error
+	// ConfirmRenewal atomically rejects revoked replacements and returns the
+	// effective revocation record for their predecessor.
+	ConfirmRenewal(ctx context.Context, replacement string, previous RevokedCert) (RevokedCert, error)
 	// ListRevokedCerts returns every revocation entry in a stable order.
 	ListRevokedCerts(ctx context.Context) ([]RevokedCert, error)
 	// Epoch returns the current monotonic revocation epoch.
@@ -108,26 +111,20 @@ var (
 	_ authn.KeyStore = (store.Store)(nil)
 )
 
-// SessionCloser terminates live spoke tunnels whose client certificate has
-// been revoked.
+// SessionCloser enforces certificate revocations against live spoke tunnels.
 //
-// It is declared here, in terms of nothing but strings, rather than imported
-// from internal/registry: the admin API's business is that a revocation takes
-// effect, not what a session pool looks like. The hub's live registry
-// satisfies it, and a hub built without one leaves [Options.Sessions] nil.
-//
-// Both methods return one cluster ID per session closed, so len is the session
-// count. Implementations must be safe for concurrent use, must not call back
-// into this package, and must return only once the sessions are actually
-// closed.
+// Each method returns one cluster ID per affected session. Implementations
+// must be safe for concurrent use and must not hold a lock across predicates.
 type SessionCloser interface {
-	// CloseRevoked closes every live session admitted by one of the given
-	// certificate serials.
+	// CloseRevoked closes sessions admitted by any of the given certificate
+	// serials, including sessions already draining.
 	CloseRevoked(serials ...string) []string
-	// CloseRevokedBy closes every live session whose admitting certificate
-	// serial isRevoked reports revoked. The predicate may be slow: an
-	// implementation must not hold a lock across it.
+	// CloseRevokedBy closes sessions whose admitting serial matches the
+	// predicate, including sessions already draining.
 	CloseRevokedBy(isRevoked func(serial string) bool) []string
+	// RetireSupersededBy removes matching sessions from routing and allows
+	// work they have already admitted to finish.
+	RetireSupersededBy(isSuperseded func(serial string) bool) []string
 }
 
 // Metrics is the narrow counter surface this package needs. Implementations
@@ -179,6 +176,9 @@ type Options struct {
 	// request happened to land on the holding replica; every other replica
 	// notices through [RevocationEnforcer].
 	Sessions SessionCloser
+	// OnCertRevoked updates the local handshake cache after a durable write
+	// and returns the effective revocation for session enforcement. Optional.
+	OnCertRevoked func(RevokedCert) RevokedCert
 	// Logger receives request and security-event logs. Nil discards them.
 	Logger *slog.Logger
 	// Metrics counts enrollments and security events. Nil means [NopMetrics].
@@ -258,6 +258,7 @@ type server struct {
 	enrollmentEnabled bool
 	draining          func() bool
 	publicURL         string
+	onCertRevoked     func(RevokedCert) RevokedCert
 
 	isNotFound func(error) bool
 	isConflict func(error) bool
@@ -336,6 +337,7 @@ func newServer(opts Options) (*server, error) {
 		enrollmentEnabled: opts.EnrollmentEnabled,
 		draining:          opts.Draining,
 		publicURL:         opts.PublicURL,
+		onCertRevoked:     opts.OnCertRevoked,
 		isNotFound:        opts.IsNotFound,
 		isConflict:        opts.IsConflict,
 	}, nil

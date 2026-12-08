@@ -13,7 +13,7 @@
 # Image tags: the immutable `X.Y.Z`, plus `X.Y` and `latest` for a
 # non-prerelease. `latest` is the newest release and nothing else: the weekly
 # CVE rebuild publishes `X.Y.Z-build.N` and leaves it alone. There is no
-# `stable` tag and no promotion step -- a release is the whole story, and a
+# `stable` tag. Release tags are attached once both digests are signed. A
 # consumer who wants a vetted digest pins one, which is why the charts pin the
 # release's image digests rather than any tag.
 #
@@ -150,6 +150,23 @@ jobs:
             echo "::warning::tag is not an ancestor of origin/main; releasing from a side branch"
           fi
 
+      # Check both charts before any job publishes binaries or image tags.
+      - name: Chart versions must equal the release version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for file in charts/prometheus-mcp-hub/Chart.yaml charts/prometheus-mcp-spoke/Chart.yaml; do
+            ver="$(yq -r '.version' "${file}")"
+            app="$(yq -r '.appVersion' "${file}")"
+            if [ "${ver}" != "${VERSION}" ] || [ "${app}" != "${VERSION}" ]; then
+              echo "::error file=${file}::Chart version (${ver}) and appVersion (${app}) must both equal the release version (${VERSION})."
+              bad=1
+            fi
+          done
+          exit "${bad}"
+
   # ---------------------------------------------------------------------------
   # Binaries, archives, checksums, SBOMs, source archive, GitHub Release.
   # ---------------------------------------------------------------------------
@@ -233,17 +250,13 @@ jobs:
   # Multi-arch images. One matrix leg per component, both off the single root
   # Dockerfile via --build-arg COMPONENT.
   # ---------------------------------------------------------------------------
-  images:
-    name: image ${{ matrix.component }}
+  scan:
+    name: build and scan ${{ matrix.component }}
     needs: [meta]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      # Push to GHCR with GITHUB_TOKEN. No PAT is used anywhere in this repo.
-      packages: write
-      # Keyless cosign + attestation signing.
-      id-token: write
-      attestations: write
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -251,7 +264,8 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.component }}
     steps:
-      - name: Harden the runner
+      - &harden_images
+        name: Harden the runner
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: block
@@ -259,7 +273,6 @@ jobs:
             *.actions.githubusercontent.com:443
             api.github.com:443
             *.blob.core.windows.net:443
-            deb.debian.org:80
             fulcio.sigstore.dev:443
             gcr.io:443
             ghcr.io:443
@@ -323,9 +336,6 @@ jobs:
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:v0.28.0@sha256:37539dd4d60fc70968d164d3850d903a2c56f6402214a1953fbf9fcb81ada731
 
-      - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
       - name: Log in to GHCR
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -333,18 +343,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # The immutable version tag, plus `major.minor` and `latest` for a
-      # non-prerelease. A prerelease is reachable only by its full tag.
-      - name: Derive image tags and OCI labels
+      - name: Derive OCI labels and annotations
         id: docker_meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.meta.outputs.prerelease == 'false' }}
-            type=raw,value=latest,enable=${{ needs.meta.outputs.prerelease == 'false' }}
           labels: |
             org.opencontainers.image.title=prometheus-mcp-fleet-${{ matrix.component }}
             org.opencontainers.image.description=MCP ${{ matrix.component }} for fleet-wide Prometheus access
@@ -355,78 +358,15 @@ jobs:
           annotations: |
             org.opencontainers.image.description=MCP ${{ matrix.component }} for fleet-wide Prometheus access
 
-      # Gate BEFORE publishing. A single-arch amd64 image is built and loaded
-      # locally, scanned, and only then is the multi-arch image pushed. The
-      # second build reuses the BuildKit cache from the first, so this costs
-      # cache lookups rather than a second compile. Scanning after the push
-      # would mean the vulnerable digest is already public and already
-      # pullable, which defeats the point of a gate.
-      - name: Build amd64 image for scanning
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          push: false
-          load: true
-          pull: true
-          tags: ${{ env.IMAGE }}:scan
-          build-args: |
-            COMPONENT=${{ matrix.component }}
-            VERSION=${{ needs.meta.outputs.version }}
-            COMMIT=${{ needs.meta.outputs.commit }}
-            SOURCE_DATE_EPOCH=${{ needs.meta.outputs.source_date_epoch }}
-          cache-from: type=gha,scope=release-${{ matrix.component }}
-          cache-to: type=gha,scope=release-${{ matrix.component }},mode=max
-        env:
-          SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.source_date_epoch }}
-
-      # Trivy runs from its own container rather than trivy-action.
-      #
-      # trivy-action installs the binary via setup-trivy, which downloads a
-      # release tarball from the GitHub asset CDN, and that download failed
-      # here with curl exit 7 (cannot connect) even with every host it resolves
-      # to on the egress allowlist. Running the published image instead removes
-      # the download entirely: the job already authenticates to GHCR to push,
-      # so this is a registry it is known to reach, and the scanner is pinned by
-      # digest like every other image in this pipeline rather than resolved
-      # through a version lookup at build time.
-      #
-      # The database still comes from GHCR (TRIVY_*_DB_REPOSITORY below), which
-      # is what the action was configured to use anyway.
-      - name: Trivy gate (HIGH/CRITICAL with a fix available)
-        env:
-          TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e
-          SCAN_REF: ${{ env.IMAGE }}:scan
-          # Trivy pulls its database from GHCR; the token lifts the anonymous
-          # pull rate limit. Referenced under `set -u`, so it must be defined.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "${HOME}/.cache/trivy:/root/.cache/trivy" \
-            -e TRIVY_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-db:2 \
-            -e TRIVY_JAVA_DB_REPOSITORY=ghcr.io/aquasecurity/trivy-java-db:1 \
-            -e GITHUB_TOKEN="${GITHUB_TOKEN}" \
-            "${TRIVY_IMAGE}" image \
-            --format table \
-            --severity HIGH,CRITICAL \
-            --ignore-unfixed \
-            --scanners vuln,secret \
-            --exit-code 1 \
-            "${SCAN_REF}"
-
-      - name: Build and push multi-arch image
+      - name: Build the multi-arch OCI archive
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
           pull: true
-          tags: ${{ steps.docker_meta.outputs.tags }}
           labels: ${{ steps.docker_meta.outputs.labels }}
           annotations: ${{ steps.docker_meta.outputs.annotations }}
           build-args: |
@@ -443,6 +383,74 @@ jobs:
           cache-to: type=gha,scope=release-${{ matrix.component }},mode=max
         env:
           SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.source_date_epoch }}
+
+      - name: Scan exact amd64 and arm64 images
+        env:
+          COMPONENT: ${{ matrix.component }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIVY_CACHE: ${{ runner.temp }}/trivy-cache
+          TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.70.0@sha256:be1190afcb28352bfddc4ddeb71470835d16462af68d310f9f4bca710961a41e
+        run: |
+          set -euo pipefail
+          hack/scan-release-image.sh release "$COMPONENT" "$RUNNER_TEMP/image.tar" "$DIGEST" "$RUNNER_TEMP/scans"
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
+
+      - name: Save approved image and index digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: approved-${{ matrix.component }}
+          path: |
+            ${{ runner.temp }}/image.tar
+            ${{ runner.temp }}/digest
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  images:
+    name: image ${{ matrix.component }}
+    needs: [meta, scan]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Push to GHCR with GITHUB_TOKEN. No PAT is used anywhere in this repo.
+      packages: write
+      # Keyless cosign + attestation signing.
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [hub, spoke]
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+    steps:
+      - *harden_images
+      - name: Checkout release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download the approved OCI archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: approved-${{ matrix.component }}
+          path: ${{ runner.temp }}/approved
+
+      - name: Publish the approved index by digest
+        id: build
+        run: hack/publish-release-image.sh "$RUNNER_TEMP/approved" "$IMAGE"
 
       - name: Attest SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -496,6 +504,7 @@ jobs:
         with:
           name: image-digest-${{ matrix.component }}
           path: digests/${{ matrix.component }}
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -572,25 +581,11 @@ jobs:
           printf '%s' "${GHCR_TOKEN}" \
             | cosign login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
 
-      # The charts version in lockstep with the application: chart 0.10.2 is
-      # what `v0.10.2` publishes, and nothing else ever publishes it. Two
-      # numbering schemes for one artifact set meant every support question
-      # started with "which chart version has the fix", and the answer lived
-      # only in the release notes.
-      - name: Chart versions must equal the release version
+      - name: Check existing version tags before packaging charts
         env:
+          NAMESPACE: ghcr.io/${{ github.repository }}
           VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          bad=0
-          for chart in charts/*/; do
-            ver="$(helm show chart "${chart}" | awk '$1=="version:"{print $2}')"
-            if [ "${ver}" != "${VERSION}" ]; then
-              echo "::error file=${chart}Chart.yaml::version ${ver} is not the release version ${VERSION}. The charts version in lockstep with the application."
-              bad=1
-            fi
-          done
-          exit "${bad}"
+        run: hack/tag-release-images.sh "$NAMESPACE" "$VERSION" digests false --check-only
 
       # A chart version may only be published once. If it already exists we
       # refuse rather than overwrite: 100 clusters resolving the same chart
@@ -685,6 +680,14 @@ jobs:
                 echo "::error::helm pull failed for the already-published ${name} ${ver}"
                 exit 1
               }
+              # A full rebuild of the same source can have a different OCI
+              # index. Reuse only a chart pinned to this approved image.
+              expected="$(yq -r '.image.digest' "${chart}/values.yaml")"
+              actual="$(helm show values "dist-charts/${name}-${ver}.tgz" | yq -r '.image.digest')"
+              if [[ "${actual}" != "${expected}" ]]; then
+                echo "::error::Existing ${name} ${ver} pins ${actual}, expected ${expected}. Retry the original approved artifacts or cut a new version."
+                exit 1
+              fi
               echo "${pull_out}"
               out="${pull_out}"
             else
@@ -762,13 +765,51 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # One status that is red if any part of the release is. The GitHub Release,
-  # the images and the charts are separate jobs; this is the single check a
-  # human, or a branch rule, looks at.
+  # Channel tags become visible only after both signed images, the binary
+  # release and both signed and attested charts are available.
   # ---------------------------------------------------------------------------
+  tags:
+    name: tag signed images
+    needs: [meta, images, binaries, charts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: release-image-tags
+      cancel-in-progress: false
+    steps:
+      - *harden_images
+      - name: Checkout release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          merge-multiple: false
+          path: digests
+
+      - name: Attach and verify image tags
+        env:
+          NAMESPACE: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          CHANNELS: ${{ needs.meta.outputs.prerelease == 'false' }}
+        run: hack/tag-release-images.sh "$NAMESPACE" "$VERSION" digests "$CHANNELS"
+
+  # A single status covers every release job, including channel publication.
   released:
     name: every release job succeeded
-    needs: [meta, binaries, images, charts]
+    needs: [meta, binaries, scan, images, charts, tags]
     if: always()
     runs-on: ubuntu-24.04
     permissions:

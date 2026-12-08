@@ -20,6 +20,10 @@ any of those would make onboarding a project rather than a command.
 
 ## Decision
 
+The [current renewal policy](../spoke-enrollment.md#renewal) uses seven-day
+leaves, daily renewal and confirmation of the persisted replacement. The
+timings below record the original design.
+
 The hub runs a small internal certificate authority.
 
 * The CA keypair is ECDSA P-256, generated on first boot, stored in a

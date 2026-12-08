@@ -258,6 +258,10 @@ func TestTokenVerifier(t *testing.T) {
 	if got := info.Extra["class"]; got != string(fleet.ClassAgent) {
 		t.Errorf("Extra[class] = %v, want %q", got, fleet.ClassAgent)
 	}
+	p, ok := info.Extra[PrincipalExtraKey].(*fleet.Principal)
+	if !ok || p == nil || p.KID != key.KID || p.Class != key.Class {
+		t.Errorf("Extra[PrincipalExtraKey] = %v, want the verified principal for %s", p, key.KID)
+	}
 	if len(info.Scopes) == 0 {
 		t.Error("TokenInfo carries no scopes")
 	}

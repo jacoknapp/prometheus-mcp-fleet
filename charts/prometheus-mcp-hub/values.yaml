@@ -32,16 +32,11 @@ image:
 imagePullSecrets: []
 
 # -- Number of hub replicas.
-# Read before raising above 1: a spoke tunnel is pinned to exactly one replica and there is
-# deliberately no hub-to-hub forwarding (BUILD_SPEC 1.11). Credential state is shared because it
-# lives in one Secret, but tunnels are not. Real HA needs every replica individually addressable
-# from outside the cluster and every spoke configured with all N addresses in `hub.endpoints`.
+# Every spoke needs a tunnel to each replica. By default the hub advertises the replica
+# count and spokes reach every pod through one hostname with session affinity disabled.
 replicaCount: 3
-# ^ Three, not one. A spoke holds a tunnel to every replica and the hub advertises how
-# many exist (see peerDiscovery below), so a rolling update never drops agent access:
-# the surviving replicas keep live tunnels throughout. Three tolerates losing one while
-# still leaving two, and the cost is small — a tunnel is a few KiB, so 100 spokes across
-# 3 replicas is ~300 tunnels fleet-wide.
+# Surviving replicas keep their tunnels during a rollout. See config.expectedClusters
+# to guard inventory-based fan-out while spokes connect to a replacement replica.
 #
 # Set 1 for a lab, or where the Ingress cannot have session affinity disabled. A single
 # replica is still a reasonable production choice: when the hub is down, monitoring is
@@ -186,6 +181,8 @@ ports:
   admin: 9090
 
 config:
+  # -- `PMF_EXPECTED_CLUSTERS`. Cluster IDs that must have live local tunnels before this replica accepts selector or untargeted fan-out queries. An empty list disables this check.
+  expectedClusters: []
   # -- `PMF_DATA_DIR`. Scratch directory for the self-generated HMAC pepper and the CA material materialised out of the CA Secret. NOTHING here is durable — it is the `/tmp` emptyDir. It must stay under `/tmp` unless you mount a writable volume elsewhere with `extraVolumes`/`extraVolumeMounts`; the chart refuses to render otherwise.
   dataDir: /tmp/prometheus-mcp-fleet
   # -- `PMF_LOG_LEVEL`. One of `debug`, `info`, `warn`, `error`.
@@ -194,8 +191,8 @@ config:
   logFormat: json
   # -- `PMF_TRUST_DOMAIN`. Appears in every spoke certificate URI SAN `pmf://<trust-domain>/spoke/<cluster-id>`. Changing it invalidates every issued spoke certificate.
   trustDomain: fleet.local
-  # -- `PMF_SPOKE_CERT_TTL`. Lifetime of an issued spoke client certificate.
-  spokeCertTTL: 336h
+  # -- `PMF_SPOKE_CERT_TTL`. Lifetime of an issued spoke client certificate. The spoke rotates daily.
+  spokeCertTTL: 168h
   # -- `PMF_ENROLLMENT_TOKEN_TTL`. Lifetime of a `pmf_enr_` token. The 15 minute default suits an imperative install where a human mints a token and uses it immediately. A GitOps rollout wants a reusable token with a much longer TTL, because the credential is reconciled from git rather than handed over once.
   enrollmentTokenTTL: 15m
   # -- `PMF_CA_ROTATION_ENABLED`. Let the hub rotate its own signing root instead of an operator
@@ -207,8 +204,7 @@ config:
   caRotationEnabled: true
   # -- `PMF_CA_ROTATE_AT_REMAINING_FRACTION`. How much of the signing root's life must be left
   # before a rotation starts: `0.2` begins in its last fifth. A root lives ten years and a
-  # rotation takes about two months at the default certificate TTL and renewal grace, so the
-  # default leaves two years of runway for a job needing one thirtieth of it. There is a floor
+  # rotation takes about 15 days at the default certificate TTL and renewal grace. There is a floor
   # underneath this that no value can lower — `2 × spokeCertTTL + renewGrace`, the time a
   # rotation cannot finish in less than — so setting this small does not let the hub start a
   # rotation it could not complete before the signer expires.
@@ -219,8 +215,8 @@ config:
   # interval and correctness does not depend on it being short: a replica lagging a poll behind
   # is still trusting every root the fleet trusts.
   caRotationPollInterval: 5m
-  # -- `PMF_RENEW_GRACE`. How long after a spoke certificate expires the hub will still renew it, given proof the spoke still holds the private key. A spoke renews at half its certificate's life, so an expired certificate means the cluster was unreachable for half a lifetime; without this it is locked out permanently, because `/renew` refuses the expired certificate and its enrollment token was burned at install. Nothing else is relaxed: the chain must still verify, the certificate must not be revoked, and the possession proof must still pass. Set to `0` to require an unexpired certificate.
-  renewGrace: 720h
+  # -- `PMF_RENEW_GRACE`. How long after a spoke certificate expires the hub will still renew it, given proof the spoke still holds the private key. This recovery window covers a week offline when the last renewal was nearly one day before disconnect. The chain, revocation and possession checks still apply. Set to `0` to require an unexpired certificate.
+  renewGrace: 24h
   # -- `PMF_AGENT_KEY_TTL`. Default lifetime of a minted `pmf_agt_` agent key, and the maximum a create request may ask for. Nothing rotates agent keys automatically (the holder is an AI agent's configuration, not a process that can re-enrol itself), so expiry is an outage on a timer. A key may be minted with no expiry at all via the no-expiry flag of `hub keys create`; revocation is then how it is withdrawn.
   agentKeyTTL: 2160h
   # -- `PMF_ADMIN_KEY_TTL`. Default and maximum lifetime of a minted `pmf_adm_` admin key, including the bootstrap key printed on first start. A separate knob from agentKeyTTL on purpose: relaxing agent expiry must not silently relax the credential that mints credentials.
@@ -229,13 +225,9 @@ config:
   stateRetention: 720h
   # -- `PMF_STATE_PRUNE_INTERVAL`. How often each replica prunes the state document. Zero disables pruning, which leaves the Secret growing toward its 700 KiB write ceiling with only `PrometheusMCPHubStateSecretLarge` to catch it.
   statePruneInterval: 6h
-  # -- `PMF_MAX_SPOKES`. Optional cap on concurrent spoke sessions on one hub replica. `0`, the
-  # default, means no limit. A cap here refuses spokes rather than shedding load: it is applied
-  # before the WebSocket upgrade, so an over-limit spoke gets a 503 and its cluster silently
-  # never joins, which looks like a missing cluster rather than a limit being hit. It also counts
-  # sessions and not clusters — a cluster running several spoke pods holds one per pod — so any
-  # number picked for a cluster count is wrong by that multiple. Set it only as a deliberate
-  # resource guard.
+  # -- `PMF_MAX_SPOKES`. Cap on concurrent spoke sessions per hub replica. `0` means unlimited.
+  # The count includes each spoke pod. A capped hub reserves one additional temporary tunnel
+  # for a verified renewal of a certificate that already holds a connection on that replica.
   maxSpokes: 0
   # -- `PMF_QUERY_TIMEOUT`. Deadline for a call that states none (metadata and selector lookups). Instant queries default to 30s and range queries to 60s at the tool layer.
   queryTimeout: 30s
@@ -515,7 +507,7 @@ metrics:
       spokesDisconnectedRatio: 0.10
       # -- Seconds of remaining CA certificate validity below which `PrometheusMCPHubCACertExpiringSoon` fires. 14 days. `promfleet_hub_ca_cert_expiry_seconds` is seconds REMAINING, not a unix timestamp.
       caCertExpirySeconds: 1209600
-      # -- Seconds of remaining spoke certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against a 14 day certificate TTL.
+      # -- Seconds of remaining spoke certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against a 7 day certificate TTL.
       spokeCertExpirySeconds: 259200
       # -- 5xx ratio of proxied requests above which `PrometheusMCPHubProxyErrorRatioHigh` fires.
       proxyErrorRatio: 0.10
@@ -525,7 +517,7 @@ metrics:
       stateBytes: 512000
       # -- Seconds since the last successful revoked-serial refresh above which `PrometheusMCPHubRevocationStale` fires. Refreshes normally land at least every 30s (the cache TTL), so 300 is ten missed refreshes.
       revocationStaleSeconds: 300
-      # -- Seconds a CA rotation phase may last before `PrometheusMCPHubCARotationStalled` fires. 75 days against the default `2 × spokeCertTTL + renewGrace` of 58 days, so a healthy rotation never trips it. Raise it if you lengthen `config.spokeCertTTL` or `config.renewGrace`.
+      # -- Seconds a CA rotation phase may last before `PrometheusMCPHubCARotationStalled` fires. 75 days against the default `2 × spokeCertTTL + renewGrace` of 15 days, so a healthy rotation never trips it. Raise it if you lengthen `config.spokeCertTTL` or `config.renewGrace`.
       caRotationStalledSeconds: 6480000
     # -- Extra rule groups appended verbatim to `spec.groups`.
     additionalGroups: []

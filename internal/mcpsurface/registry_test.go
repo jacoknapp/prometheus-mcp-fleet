@@ -14,8 +14,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-
-	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
 )
 
 // noopTool is a handler that ignores its input; registration tests do not call
@@ -431,11 +429,10 @@ func TestResourceHandlerError(t *testing.T) {
 func TestResourceSeesPrincipal(t *testing.T) {
 	t.Parallel()
 	want := testPrincipal("kid-res")
+	verifier := okVerifier()
+	verifier.info.Extra = map[string]any{PrincipalExtraKey: want}
 	s := newTestServer(t, func(o *Options) {
-		o.Verifier = PrincipalVerifier(
-			okVerifier().TokenVerifier(),
-			func(context.Context, string) (*fleet.Principal, error) { return want, nil },
-		)
+		o.Verifier = verifier.TokenVerifier()
 	})
 	s.AddResource(Resource{URI: "fleet://me", Name: "me"},
 		func(_ context.Context, req *ResourceRequest) (ResourceContent, error) {

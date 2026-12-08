@@ -34,6 +34,15 @@
 // hub's certificate renewal endpoint proves possession of the same certificates
 // with the same construction and must not have a second copy of it.
 //
-// Nothing above the transport knows any of this exists: the reversed-role gRPC,
-// the registry, the proxy and the session semantics are untouched.
+// # Registration and certificate rotation
+//
+// Accepted advertises support for a Registered RPC. OnConnected runs upon
+// acceptance, while the hub is still attaching the connection. When the spoke
+// requested notification, the hub sends Registered after the registry admits
+// the route. A hub running an older release omits the capability, and an older
+// spoke omits the request. Both can still carry ordinary queries.
+//
+// A full hub can admit one additional physical tunnel when the replacement
+// leaf's signed predecessor matches a live session for the same cluster and
+// instance. The hub closes each physical tunnel when its leaf expires.
 package wstun

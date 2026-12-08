@@ -137,7 +137,7 @@ func (t *Tools) registerDiscovery(s *mcpsurface.Server) {
 	mcpsurface.AddTool(s, mcpsurface.Tool{
 		Name:  ToolListClusters,
 		Title: "List clusters",
-		Description: "List every Prometheus cluster this credential can reach, with the facts " +
+		Description: "List every Prometheus cluster visible to this credential on this hub replica, with the facts " +
 			"needed to choose one: status, labels, version, retention, scrape interval, series " +
 			"count, job count, firing alerts and whether an Alertmanager is configured. " +
 			"Answered from cached facts the clusters publish themselves, so it costs no " +
@@ -510,8 +510,8 @@ func (t *Tools) registerFanout(s *mcpsurface.Server) {
 			"with a cluster label injected into every series. The expression is validated once " +
 			"at the hub, so a syntax error costs one round trip and not a hundred. Partial " +
 			"failure is normal and is reported loudly: coverage says how many clusters " +
-			"answered and the preamble says it in words. Never present a fan-out as a complete " +
-			"fleet picture unless coverage.complete is true. Each cluster contributes at most " +
+			"answered and the preamble says it in words. coverage.complete applies to the selected clusters. " +
+			"With coverage.basis=localRegistry other replicas may see additional clusters. Each cluster contributes at most " +
 			"maxSeriesPerCluster series, which is deliberately small — aggregate in the " +
 			"expression instead of raising it. An untargeted fan-out over a large fleet is " +
 			"refused; pass clusters or labelSelector.",

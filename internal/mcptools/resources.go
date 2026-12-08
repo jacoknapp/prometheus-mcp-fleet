@@ -48,7 +48,7 @@ func (t *Tools) RegisterResources(s *mcpsurface.Server) {
 		URI:   ResourceClusters,
 		Name:  "fleet-clusters",
 		Title: "Fleet clusters",
-		Description: "Every cluster this credential can reach, with the routing facts needed " +
+		Description: "Every cluster visible to this credential on this hub replica, with the routing facts needed " +
 			"to choose one. The same payload as list_clusters with default arguments. Read " +
 			"this once at the start of a session instead of guessing cluster names.",
 	}, t.readClusters)
@@ -193,7 +193,7 @@ func (t *Tools) readFiringAlerts(
 	// Deterministic order, so the clusters that fall past the cap are the
 	// same ones on every read.
 	slices.SortFunc(clusters, func(a, b fleet.Cluster) int { return strings.Compare(a.ID, b.ID) })
-	cov := Coverage{Requested: len(clusters)}
+	cov := Coverage{Basis: coverageLocal, Requested: len(clusters)}
 	if len(clusters) > MaxClustersCeiling {
 		for _, c := range clusters[MaxClustersCeiling:] {
 			cov.Failed++
@@ -267,7 +267,7 @@ func (t *Tools) readFiringAlerts(
 	slices.SortFunc(out.Failed, func(a, b ClusterFailure) int {
 		return strings.Compare(a.Cluster, b.Cluster)
 	})
-	cov.Complete = cov.OK == cov.Requested
+	cov.Complete = cov.Requested > 0 && cov.OK == cov.Requested
 	out.Coverage = cov
 	out.Total = len(out.Alerts)
 	kept, trunc := render.TruncateItems(out.Alerts, MaxFleetAlerts,
@@ -286,14 +286,18 @@ func (t *Tools) readFiringAlerts(
 	}
 	out.Alerts = fitted
 	out.Truncated = trunc
-	if cov.Complete {
-		out.Preamble = fmt.Sprintf("Complete result: all %d clusters answered.", cov.OK)
-	} else {
+	switch {
+	case cov.Requested == 0:
+		out.Preamble = "No clusters were visible to query."
+	case cov.Complete:
+		out.Preamble = fmt.Sprintf("Complete result: all %d selected clusters answered.", cov.OK)
+	default:
 		out.Preamble = fmt.Sprintf(
 			"Partial result: %d of %d clusters. %d could not be read and are named in failed; "+
 				"this is not the whole fleet's alert state.",
 			cov.OK, cov.Requested, cov.Failed)
 	}
+	out.Preamble += localCoverageNote
 	return jsonContent(out)
 }
 
@@ -402,8 +406,9 @@ monotonically rising line that means nothing; wrap it in ` + "`rate()`" + ` or
    ` + "`query_range`" + ` costs orders of magnitude more. Check first when unsure.
 3. Aggregate in the expression rather than raising ` + "`maxSeries`" + `. ` + "`sum by(job)`" + `
    over twelve series beats twelve hundred raw ones for every purpose you have.
-4. On a fan-out, read ` + "`coverage.complete`" + ` before reporting a fleet-wide
-   minimum, maximum or ranking. Partial coverage is the normal case.
+4. On a fan-out, read ` + "`coverage.complete`" + ` and ` + "`coverage.basis`" + `.
+   With localRegistry, other replicas may see additional clusters. Supply the expected
+   cluster IDs when reporting a fleet-wide minimum, maximum or ranking.
 
 ## Untrusted data
 

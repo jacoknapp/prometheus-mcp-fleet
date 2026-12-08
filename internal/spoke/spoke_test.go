@@ -554,11 +554,41 @@ func (f *renewFixture) run(t *testing.T) func() {
 	}
 }
 
-// TestRenewLoopRenewsAtHalfLifeAndReconnects is the property the whole design
+func TestRenewalCheckDelay(t *testing.T) {
+	t.Parallel()
+	f := newRenewFixture(t)
+	f.spoke.timing.renewCheck = time.Hour
+	now := f.clock.Now().Truncate(time.Second)
+	f.spoke.now = func() time.Time { return now }
+	for _, tc := range []struct {
+		name      string
+		remaining time.Duration
+		dirty     bool
+		want      time.Duration
+	}{
+		{"long-lived", 14 * 24 * time.Hour, false, time.Hour},
+		{"one-hour certificate", time.Hour, false, 20 * time.Minute},
+		{"backdated short certificate", 30 * time.Second, false, 10 * time.Second},
+		{"near expiry", time.Second, false, time.Second},
+		{"expired", -time.Second, false, time.Minute},
+		{"storage retry", 14 * 24 * time.Hour, true, time.Minute},
+		{"short certificate with pending save", 30 * time.Second, true, 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.spoke.setIdentity(f.hub.ca.identityOver(t, "prod-eu-1", now.Add(-5*time.Minute), now.Add(tc.remaining)))
+			f.spoke.identityUnpersisted.Store(tc.dirty)
+			if got := f.spoke.renewalCheckDelay(); got != tc.want {
+				t.Errorf("delay = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRenewLoopRenewsDailyAndReconnects is the property the whole design
 // rests on: a renewed certificate has to reach the tunnels, and the only way
 // it does is by dropping them. A spoke that renewed and kept its old
 // connection would present the old certificate until it expired.
-func TestRenewLoopRenewsAtHalfLifeAndReconnects(t *testing.T) {
+func TestRenewLoopRenewsDailyAndReconnects(t *testing.T) {
 	t.Parallel()
 
 	f := newRenewFixture(t)
@@ -573,7 +603,7 @@ func TestRenewLoopRenewsAtHalfLifeAndReconnects(t *testing.T) {
 	// Nothing is due yet, and nothing must happen while that is true.
 	time.Sleep(20 * time.Millisecond)
 	if f.spoke.currentIdentity() != original {
-		t.Fatal("the certificate was renewed before it was half spent")
+		t.Fatal("the certificate was renewed before the daily deadline")
 	}
 	select {
 	case <-before:
@@ -581,8 +611,8 @@ func TestRenewLoopRenewsAtHalfLifeAndReconnects(t *testing.T) {
 	default:
 	}
 
-	// Past half life.
-	f.clock.Advance(8 * 24 * time.Hour)
+	// Move the persisted leaf to its daily renewal boundary.
+	f.clock.Advance(23 * time.Hour)
 
 	eventually(t, "the certificate to be renewed", func() bool {
 		return f.spoke.currentIdentity() != original
@@ -1043,10 +1073,9 @@ func TestDialOnceServesTheHubOverARealTunnel(t *testing.T) {
 	}
 }
 
-// TestDialOnceDropsTheTunnelOnAReconnectSignal is how a renewed certificate
-// reaches the hub. Waiting for the old connection to die on its own would mean
-// presenting the superseded certificate for up to another week.
-func TestDialOnceDropsTheTunnelOnAReconnectSignal(t *testing.T) {
+// TestDialOnceKeepsTheOldTunnelOnARenewalSignal verifies the signal only
+// wakes supervisors. The serving tunnel stays live until the hub replaces it.
+func TestDialOnceKeepsTheOldTunnelOnARenewalSignal(t *testing.T) {
 	t.Parallel()
 
 	ca := newTestCA(t)
@@ -1057,26 +1086,25 @@ func TestDialOnceDropsTheTunnelOnAReconnectSignal(t *testing.T) {
 	s.facts = newFacts(t, s.prom)
 	s.setIdentity(ca.identityOver(t, "prod-eu-1", clock.Now().Add(-time.Hour), clock.Now().Add(24*time.Hour)))
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	reason := make(chan string, 1)
 	go func() { reason <- s.dialOnce(ctx, hub.url, quiet(), newCoverage(true)) }()
 
 	session := hub.awaitSession(t)
+	s.setIdentity(ca.identityOver(t, "prod-eu-1", clock.Now(), clock.Now().Add(24*time.Hour)))
 	s.signalReconnect()
 
-	select {
-	case got := <-reason:
-		if got != "context-cancelled" {
-			t.Errorf("dialOnce reported %q after a reconnect signal, want context-cancelled", got)
+	for range 3 {
+		if _, err := session.Describe(ctx, ""); err != nil {
+			t.Fatalf("the old tunnel stopped serving when the replacement was published: %v", err)
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("a reconnect signal did not drop the tunnel")
 	}
+	cancel()
 	select {
-	case <-session.Done():
+	case <-reason:
 	case <-time.After(20 * time.Second):
-		t.Fatal("the hub still thinks the session is live after the spoke reconnected")
+		t.Fatal("the old tunnel did not close on shutdown")
 	}
 }
 

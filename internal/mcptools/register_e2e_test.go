@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -46,6 +47,64 @@ func connectRegistered(t *testing.T) (*mcp.ClientSession, *harness) {
 	}
 	t.Cleanup(func() { _ = sess.Close() })
 	return sess, h
+}
+
+// TestRegisteredReplicaCoverage exercises the same caller against two replicas
+// whose local registries disagree about which production clusters exist.
+func TestRegisteredReplicaCoverage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		visible int
+	}{
+		{"one replica sees one cluster", 1},
+		{"another replica sees both", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess, h := connectRegistered(t)
+			h.clusters.entries = h.clusters.entries[:tc.visible]
+			for _, selection := range []struct {
+				args      map[string]any
+				basis     string
+				requested int
+			}{
+				{map[string]any{"query": "up"}, "localRegistry", tc.visible},
+				{map[string]any{"query": "up", "labelSelector": map[string]string{"env": "prod"}}, "localRegistry", tc.visible},
+				{map[string]any{"query": "up", "clusters": connectedClusters}, "explicitClusters", 2},
+			} {
+				res, err := sess.CallTool(t.Context(), &mcp.CallToolParams{Name: ToolFanoutQuery, Arguments: selection.args})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.IsError {
+					t.Fatalf("fanout_query returned a tool error: %+v", res.Content)
+				}
+				var out FanoutQueryOut
+				decodeCallToolResult(t, res, &out)
+				if out.Coverage.Basis != selection.basis || out.Coverage.Requested != selection.requested ||
+					out.Coverage.OK != tc.visible || out.Coverage.Complete != (selection.requested == tc.visible) ||
+					strings.Contains(out.Preamble, "Other replicas") != (selection.basis == "localRegistry") {
+					t.Errorf("selection %v: %+v, %q", selection.args, out.Coverage, out.Preamble)
+				}
+			}
+			resource, err := sess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: ResourceFiringAlerts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(resource.Contents) != 1 {
+				t.Fatalf("resource contents = %d, want 1", len(resource.Contents))
+			}
+			var out FleetAlertsOut
+			if err := json.Unmarshal([]byte(resource.Contents[0].Text), &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.Coverage.Basis != "localRegistry" || out.Coverage.Requested != tc.visible ||
+				out.Coverage.OK != tc.visible || !out.Coverage.Complete || !strings.Contains(out.Preamble, "Other replicas") {
+				t.Errorf("alerts: %+v, %q", out.Coverage, out.Preamble)
+			}
+		})
+	}
 }
 
 // toolStructuredError decodes the "error" object every ToolError-carrying

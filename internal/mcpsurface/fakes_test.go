@@ -40,8 +40,7 @@ func testPrincipal(kid string) *fleet.Principal {
 }
 
 // fakeVerifier is a hand-written [TokenVerifier] that records what it was
-// asked and answers from a fixed script. It stands in for authn.Verifier,
-// which this package deliberately does not import.
+// asked and answers from a fixed script.
 type fakeVerifier struct {
 	// info is returned for a matching token. A nil info with a nil err
 	// reproduces an SDK-hostile verifier that reports neither.

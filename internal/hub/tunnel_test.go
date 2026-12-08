@@ -9,11 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/store"
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/tunnel"
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/tunnel/memtun"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/tunnel/tunneltest"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/tunnel/wstun"
 )
@@ -63,6 +67,90 @@ func TestRevokedSerialsRefusesToStartWithAnUnreadableDenylist(t *testing.T) {
 	// spoke, so this is a startup failure rather than a warning.
 	if err == nil || !strings.Contains(err.Error(), "load the revocation list") {
 		t.Fatalf("error = %v, want a refusal to start", err)
+	}
+}
+
+func TestAdminRevocationUpdatesTheWarmHandshakeCache(t *testing.T) {
+	t.Parallel()
+
+	h, _ := newWiredHub(t, newHubConfig(t))
+	raw := mintKey(t, h, fleet.ClassAdmin, nil)
+	h.tunnel = mustTunnelServer(t, h)
+	admin := mustStartAdmin(t, h)
+	const serial = "0a0b0c"
+	if h.isRevoked(serial) {
+		t.Fatal("an unrevoked certificate was refused")
+	}
+
+	// Repeat the normal administration request to cover re-revocation.
+	for range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+			"http://"+admin.Addr()+"/admin/v1/certs/"+serial+"/revoke",
+			strings.NewReader(`{"reason":"decommissioned"}`))
+		if err != nil {
+			t.Fatalf("build admin request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+raw)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("revoke certificate: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("revoke certificate = HTTP %d, want 204", resp.StatusCode)
+		}
+		if !h.isRevoked(serial) {
+			t.Fatal("the handshake cache did not see the committed revocation")
+		}
+	}
+}
+
+func TestSupersededSerialCannotRegisterAfterRevocation(t *testing.T) {
+	t.Parallel()
+	h, _ := newWiredHub(t, newHubConfig(t))
+	h.tunnel = mustTunnelServer(t, h)
+	old := store.RevokedCert{Serial: "ab", NotAfter: time.Now().Add(time.Hour)}
+	recorded, err := h.store.ConfirmRenewal(t.Context(), "bc", old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.recordRevocation(recorded)
+	if !h.isRevoked(old.Serial) {
+		t.Fatal("a warm handshake cache did not deny the superseded serial")
+	}
+	// Model a session that authenticated before the commit but reached
+	// the registry afterward, when matching sessions had already retired.
+	session := memtun.Pair(tunnel.Identity{ClusterID: "prod", CertSerial: old.Serial}, 1, &tunneltest.EchoHandler{})
+	if release, err := h.registry.OnSession(t.Context(), session); err == nil {
+		release()
+		t.Fatal("the registry admitted a superseded certificate")
+	}
+}
+
+func TestRevocationCacheKeepsHardRevocationWhenConfirmationReturnsLate(t *testing.T) {
+	t.Parallel()
+	st := newFileStore(t)
+	c := &revocationCache{store: st}
+	if err := c.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	soft, err := st.ConfirmRenewal(t.Context(), "bc", store.RevokedCert{
+		Serial: "ab", NotAfter: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.record(soft)
+	revoke(t, st, soft.Serial)
+	if err := c.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if hard, ok := c.lookup(soft.Serial); !ok || hard.Superseded || hard.Reason != "decommissioned" {
+		t.Fatalf("peer refresh = %+v, %v", hard, ok)
+	}
+	if got := c.record(soft); got.Superseded {
+		t.Fatal("delayed confirmation downgraded the operator revocation")
 	}
 }
 
@@ -181,7 +269,7 @@ func TestRevocationCacheFailsOnStaleDataRatherThanDisconnectingTheFleet(t *testi
 	}
 }
 
-func TestRevocationCacheForgetsEntriesWhoseCertificateHasExpired(t *testing.T) {
+func TestRevocationCacheRetainsExpiredEntriesForSessionEnforcement(t *testing.T) {
 	t.Parallel()
 
 	st := newFileStore(t)
@@ -204,8 +292,8 @@ func TestRevocationCacheForgetsEntriesWhoseCertificateHasExpired(t *testing.T) {
 	if err := c.refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if c.isRevoked("expired1") {
-		t.Fatal("an entry whose certificate has expired is still carried")
+	if !c.isRevoked("expired1") {
+		t.Fatal("an expired certificate lost its revocation before its session could be enforced")
 	}
 	if !c.isRevoked("forever1") {
 		t.Fatal("an entry with no recorded expiry was dropped")

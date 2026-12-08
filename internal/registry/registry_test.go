@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -670,6 +671,32 @@ func TestStateMachine(t *testing.T) {
 			t.Errorf("Session error = %v, want ErrUnknownCluster and tunnel.ErrNotConnected", err)
 		}
 	})
+}
+
+func TestVisibleIfConnectedRequiresEveryLocalTunnel(t *testing.T) {
+	t.Parallel()
+	r := mustNew(t, Options{FactsPollInterval: time.Hour})
+	p := &fleet.Principal{Scope: &fleet.Scope{Clusters: fleet.ClusterScope{Allow: []string{"west"}}}}
+	expected := []string{"west", "east"}
+	attach(t, r, newFakeSession("west", 1))
+	attach(t, r, newFakeSession("other", 1))
+
+	check := func(ready bool) {
+		t.Helper()
+		got, ok := r.VisibleIfConnected(p, expected)
+		if ok != ready || (!ready && len(got) != 0) || (ready && !slices.Equal(ids(got), []string{"west"})) {
+			t.Fatalf("VisibleIfConnected = %v, %v; want scoped inventory only when ready=%v", ids(got), ok, ready)
+		}
+	}
+	check(false)
+	s := newFakeSession("east", 1)
+	s.facts.Cluster.Prometheus.Reachable = false
+	release := attach(t, r, s)
+	check(true)
+	release()
+	check(false) // The disconnect-grace snapshot has no live tunnel.
+	attach(t, r, newFakeSession("east", 2))
+	check(true)
 }
 
 func TestVisible(t *testing.T) {
@@ -1704,4 +1731,30 @@ func TestSiblingPods(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReplacementRetainsRoutableIncumbent(t *testing.T) {
+	t.Parallel()
+	r := mustNew(t, Options{})
+	t.Cleanup(func() { r.Close("test") })
+	current := newFakeSessionInstance("prod-eu", 100, "pod-a")
+	current.ident.PredecessorSerial = "old"
+	attach(t, r, current)
+	late := newFakeSessionInstance("prod-eu", 100, "pod-a")
+	late.ident.CertSerial = "old"
+	if _, err := r.OnSession(t.Context(), late); !errors.Is(err, ErrRejectedSession) {
+		t.Fatalf("late predecessor admitted: %v", err)
+	}
+	candidate := newFakeSessionInstance("prod-eu", 101, "pod-a")
+	candidate.ident.CertSerial = "next"
+	candidate.describeFn = func(int, string) (tunnel.Facts, error) {
+		_ = candidate.Close("lost transport during admission")
+		return candidate.facts, nil
+	}
+	if _, err := r.OnSession(t.Context(), candidate); !errors.Is(err, tunnel.ErrSessionClosed) {
+		t.Fatalf("disconnected candidate admitted: %v", err)
+	}
+	if got, err := r.Session("prod-eu"); err != nil || got != current || len(current.closes()) != 0 {
+		t.Fatalf("lost incumbent after failed handoffs: %v, %v", got, err)
+	}
 }

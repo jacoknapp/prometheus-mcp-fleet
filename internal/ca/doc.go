@@ -50,7 +50,7 @@
 //
 // # Rotation
 //
-//   - Spoke certificates are short-lived (14 days by default) and are rotated
+//   - Spoke certificates are short-lived (seven days by default) and are rotated
 //     by re-enrolling or by renewing well before expiry. Because the identity
 //     lives in the SAN and not in the key, a renewed certificate is
 //     indistinguishable from the old one to the registry.

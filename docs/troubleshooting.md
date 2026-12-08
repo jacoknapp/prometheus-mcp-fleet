@@ -197,7 +197,7 @@ revoked; check the hub's audit log for the serial.
 **`certificate has expired`** — renewal has been failing for at least half the
 certificate's lifetime. The spoke's logs have the renewal error. This usually
 recovers on its own: `/renew` accepts a certificate that has already expired,
-within `--renew-grace` (default 30 days), and the spoke keeps retrying
+within `--renew-grace` (default 24 hours), and the spoke keeps retrying
 automatically on its normal renewal schedule once the underlying cause is
 fixed. Only past that grace period does the identity need a fresh enrollment
 token.

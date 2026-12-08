@@ -251,6 +251,35 @@ func TestBurnEnrollmentIsAtomicAcrossReplicas(t *testing.T) {
 	}
 }
 
+func TestConfirmRenewalReplayObservesRemoteOperatorRevocation(t *testing.T) {
+	t.Parallel()
+	_, client := newFakeAPI(t)
+	_, confirmer := newStore(t, secretstore.Options{Client: client, CacheTTL: time.Hour})
+	_, operator := newStore(t, secretstore.Options{Client: client})
+	ctx := t.Context()
+	previous := store.RevokedCert{Serial: "ab", NotAfter: tBase.Add(24 * time.Hour)}
+	if got, err := confirmer.ConfirmRenewal(ctx, "bc", previous); err != nil || !got.Superseded {
+		t.Fatalf("initial confirmation = %+v, %v", got, err)
+	}
+	revoked := store.RevokedCert{
+		Serial: previous.Serial, Reason: "operator", RevokedAt: tBase, NotAfter: tBase.Add(time.Hour),
+	}
+	if err := operator.RevokeCert(ctx, revoked); err != nil {
+		t.Fatal(err)
+	}
+	revoked.NotAfter = previous.NotAfter
+	if got, err := confirmer.ConfirmRenewal(ctx, "bc", previous); err != nil || got != revoked {
+		t.Fatalf("confirmation after operator escalation = %+v, %v, want %+v", got, err, revoked)
+	}
+
+	if err := operator.RevokeCert(ctx, store.RevokedCert{Serial: "bc"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confirmer.ConfirmRenewal(ctx, "bc", previous); !errors.Is(err, store.ErrRevoked) {
+		t.Fatalf("confirmation with operator-revoked replacement = %v, want ErrRevoked", err)
+	}
+}
+
 // TestConcurrentDistinctWritesAllLand proves the retry loop merges rather
 // than clobbers: two writers changing different records must both survive.
 func TestConcurrentDistinctWritesAllLand(t *testing.T) {
@@ -804,7 +833,7 @@ func TestPruneIsSafeWithSeveralReplicas(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start // release them together, which is the rollout shape
-			res, err := s.Prune(context.Background(), 24*time.Hour)
+			res, err := s.Prune(context.Background(), 24*time.Hour, 0)
 			mu.Lock()
 			defer mu.Unlock()
 			removed += res.Keys

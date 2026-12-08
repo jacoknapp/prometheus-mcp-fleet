@@ -104,11 +104,11 @@ func TestReserveSession(t *testing.T) {
 		t.Parallel()
 		s := &Server{}
 		for i := range 3 {
-			if !s.reserveSession() {
+			if !s.reserveSession(tunnel.Identity{}) {
 				t.Fatalf("reserveSession() refused at %d with no cap configured", i)
 			}
 		}
-		if s.atSessionLimit() {
+		if s.atSessionLimit(false) {
 			t.Error("atSessionLimit() = true with no cap configured")
 		}
 	})
@@ -117,21 +117,54 @@ func TestReserveSession(t *testing.T) {
 		t.Parallel()
 		s := &Server{cfg: ServerConfig{MaxSessions: 2}}
 		// Both calls must run: || would short-circuit and reserve only one.
-		first, second := s.reserveSession(), s.reserveSession()
+		first, second := s.reserveSession(tunnel.Identity{}), s.reserveSession(tunnel.Identity{})
 		if !first || !second {
 			t.Fatal("reserveSession() refused inside the cap")
 		}
-		if !s.atSessionLimit() {
+		if !s.atSessionLimit(false) {
 			t.Error("atSessionLimit() = false at the cap")
 		}
-		if s.reserveSession() {
+		if s.reserveSession(tunnel.Identity{}) {
 			t.Error("reserveSession() = true beyond the cap")
 		}
-		s.sessions.Add(-1)
-		if !s.reserveSession() {
+		s.releaseSession(tunnel.Identity{})
+		if !s.reserveSession(tunnel.Identity{}) {
 			t.Error("reserveSession() = false after a slot was released")
 		}
 	})
+}
+
+func TestHandoffSlotIsExclusive(t *testing.T) {
+	t.Parallel()
+	s := &Server{cfg: ServerConfig{MaxSessions: 2}}
+	old := tunnel.Identity{ClusterID: "alpha", InstanceID: "one", CertSerial: "a"}
+	replacement := tunnel.Identity{ClusterID: "alpha", InstanceID: "one", CertSerial: "b", PredecessorSerial: "a"}
+	if !s.reserveSession(old) || !s.reserveSession(replacement) {
+		t.Fatal("could not fill normal slots")
+	}
+	other := replacement
+	other.ClusterID = "beta"
+	if s.reserveSession(other) || s.reserveSession(replacement) {
+		t.Fatal("another cluster or an existing successor took an overlap slot")
+	}
+	s.releaseSession(replacement)
+	if !s.reserveSession(old) {
+		t.Fatal("could not restore normal capacity")
+	}
+	// Both handshakes may have passed the pre-upgrade check before either
+	// authenticates. The final reservation still permits only one successor.
+	start, admitted := make(chan struct{}), make(chan bool, 2)
+	for range 2 {
+		go func() {
+			<-start
+			admitted <- s.reserveSession(replacement)
+		}()
+	}
+	close(start)
+	first, second := <-admitted, <-admitted
+	if first == second || s.sessions.Load() != 3 {
+		t.Fatalf("concurrent admissions = (%t, %t), count %d", first, second, s.sessions.Load())
+	}
 }
 
 func TestNewServerUsesDefaultLogger(t *testing.T) {

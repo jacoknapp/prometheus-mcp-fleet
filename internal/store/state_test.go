@@ -906,7 +906,7 @@ func TestStatePrune(t *testing.T) {
 	t.Run("removes what stopped mattering", func(t *testing.T) {
 		t.Parallel()
 		s := newSeeded(t)
-		res, changed, err := s.Prune(now, retain)
+		res, changed, err := s.Prune(now, retain, 0)
 		if err != nil || !changed {
 			t.Fatalf("Prune() = %+v, %v, %v; want a change", res, changed, err)
 		}
@@ -919,7 +919,7 @@ func TestStatePrune(t *testing.T) {
 		t.Parallel()
 		s := newSeeded(t)
 		// Both records lapsed 48h ago; a 72h window keeps them.
-		res, changed, err := s.Prune(now, 72*time.Hour)
+		res, changed, err := s.Prune(now, 72*time.Hour, 0)
 		if err != nil {
 			t.Fatalf("Prune: %v", err)
 		}
@@ -934,7 +934,7 @@ func TestStatePrune(t *testing.T) {
 		if _, err := s.RevokeCert(RevokedCert{Serial: "0b", RevokedAt: tBase}, clockAt(now)); err != nil {
 			t.Fatalf("RevokeCert: %v", err)
 		}
-		res, _, err := s.Prune(now, 0)
+		res, _, err := s.Prune(now, 0, 0)
 		if err != nil {
 			t.Fatalf("Prune: %v", err)
 		}
@@ -954,7 +954,7 @@ func TestStatePrune(t *testing.T) {
 		if _, err := s.RevokeKey(immortal.KID, "leaked", tBase, clockAt(now)); err != nil {
 			t.Fatalf("RevokeKey: %v", err)
 		}
-		res, changed, err := s.Prune(now, 0)
+		res, changed, err := s.Prune(now, 0, 0)
 		if err != nil {
 			t.Fatalf("Prune: %v", err)
 		}
@@ -966,7 +966,7 @@ func TestStatePrune(t *testing.T) {
 	t.Run("negative retention is refused", func(t *testing.T) {
 		t.Parallel()
 		s := NewState()
-		if _, _, err := s.Prune(now, -time.Second); !errors.Is(err, ErrInvalid) {
+		if _, _, err := s.Prune(now, -time.Second, 0); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("Prune(negative) = %v, want ErrInvalid", err)
 		}
 	})
@@ -1008,7 +1008,7 @@ func TestStatePrune(t *testing.T) {
 		put(tieA)
 		put(tieB)
 
-		res, changed, err := s.Prune(now, 0)
+		res, changed, err := s.Prune(now, 0, 0)
 		if err != nil || !changed {
 			t.Fatalf("Prune() = %+v, %v, %v; want a change", res, changed, err)
 		}
@@ -1026,4 +1026,51 @@ func TestStatePrune(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStateConfirmRenewalPreservesPriorRevocations(t *testing.T) {
+	t.Parallel()
+	st := NewState()
+	clock := func() time.Time { return tBase }
+	old := RevokedCert{Serial: "aa", NotAfter: tExpires}
+	if changed, err := st.ConfirmRenewal("", old, clock); changed || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing replacement = %v, %v", changed, err)
+	}
+	if changed, err := st.ConfirmRenewal("bb", old, clock); !changed || err != nil {
+		t.Fatalf("first confirmation = %v, %v", changed, err)
+	}
+	if changed, err := st.ConfirmRenewal("bb", old, clock); changed || err != nil {
+		t.Fatalf("repeat confirmation = %v, %v", changed, err)
+	}
+	if changed, err := st.ConfirmRenewal("aa", RevokedCert{Serial: "cc", NotAfter: tExpires}, clock); changed || !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoked replacement = %v, %v", changed, err)
+	}
+	admin := RevokedCert{Serial: old.Serial, RevokedAt: tBase, Reason: "operator", NotAfter: tBase}
+	if _, err := st.RevokeCert(admin, clock); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := st.ConfirmRenewal("bb", old, clock); changed || err != nil {
+		t.Fatalf("repeat confirmation after escalation = %v, %v", changed, err)
+	}
+	admin.NotAfter = tExpires
+	if got := st.RevokedCerts[old.Serial]; got != admin {
+		t.Fatalf("escalated record = %+v, want %+v", got, admin)
+	}
+	// A confirmation after an earlier operator revocation can still extend
+	// an estimated expiry using the signed value.
+	admin.Serial, admin.NotAfter = "cc", tBase
+	old.Serial = admin.Serial
+	if _, err := st.RevokeCert(admin, clock); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := st.ConfirmRenewal("bb", old, clock); !changed || err != nil {
+		t.Fatalf("extend an existing operator revocation = %v, %v", changed, err)
+	}
+	admin.NotAfter = old.NotAfter
+	if got := st.RevokedCerts[admin.Serial]; got != admin {
+		t.Fatalf("extended record = %+v, want %+v", got, admin)
+	}
+	if _, _, err := st.Prune(tExpires, 0, -time.Second); !errors.Is(err, ErrInvalid) {
+		t.Fatal("negative grace accepted")
+	}
 }

@@ -1489,16 +1489,18 @@ func TestSessionResolutionIsDefensive(t *testing.T) {
 
 	f := newFixture(t, Options{}, "prod-eu")
 
-	_, err := f.proxy.session("ghost")
+	_, _, err := f.proxy.session("ghost")
 	if !errors.Is(err, registry.ErrUnknownCluster) {
 		t.Errorf("session(ghost) = %v, want registry.ErrUnknownCluster", err)
 	}
 	if !errors.Is(err, tunnel.ErrNotConnected) {
 		t.Errorf("session(ghost) = %v, want it to also report tunnel.ErrNotConnected", err)
 	}
-	if _, err := f.proxy.session("prod-eu"); err != nil {
-		t.Errorf("session(prod-eu) = %v, want the live session", err)
+	_, release, err := f.proxy.session("prod-eu")
+	if err != nil {
+		t.Fatalf("session(prod-eu) = %v, want the live session", err)
 	}
+	release()
 }
 
 // TestLimitsOfDefaultsToZero covers the defensive branch: authorization has
@@ -1553,4 +1555,63 @@ func TestGzipHeaderCutByTheCap(t *testing.T) {
 		t.Errorf("result = %+v, want a truncated, empty body", res)
 	}
 	f.budgetsAreClean(t, "prod-eu")
+}
+
+// A renewal can arrive after Do has returned the response head but while
+// readCapped is still reading the predecessor's multiplexed stream.
+func TestCertificateHandoffDrainsStreamingQuery(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t, Options{})
+	old := newFakeSession("prod-eu")
+	old.ident.InstanceID = "pod-a"
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close(); _ = reader.Close() })
+	old.doFn = func(context.Context, int, *tunnel.Request) (*tunnel.Response, error) {
+		return &tunnel.Response{StatusCode: 200, Body: reader}, nil
+	}
+	if _, err := f.reg.OnSession(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	type reply struct {
+		result *Result
+		err    error
+	}
+	done := make(chan reply, 1)
+	go func() {
+		result, err := f.proxy.Do(t.Context(), allowAll(), queryCall("prod-eu"))
+		done <- reply{result, err}
+	}()
+	// This write returns only after the caller has started reading the body.
+	if _, err := io.WriteString(writer, "first"); err != nil {
+		t.Fatal(err)
+	}
+	fresh := newFakeSession("prod-eu")
+	fresh.ident.InstanceID = old.ident.InstanceID
+	fresh.ident.CertSerial = "renewed"
+	if _, err := f.reg.OnSession(t.Context(), fresh); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := f.proxy.Do(t.Context(), allowAll(), queryCall("prod-eu")); err != nil || res.Status != 200 || len(fresh.observed()) != 1 {
+		t.Fatalf("new call did not reach replacement: result=%v, err=%v", res, err)
+	}
+	select {
+	case <-old.Done():
+		t.Fatal("old tunnel closed with response still streaming")
+	default:
+	}
+	if _, err := io.WriteString(writer, " and last"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	if got.err != nil || string(got.result.Body) != "first and last" {
+		t.Fatalf("old call = %v, %v", got.result, got.err)
+	}
+	select {
+	case <-old.Done():
+	case <-time.After(time.Second):
+		t.Fatal("old tunnel remained open after the response finished")
+	}
 }

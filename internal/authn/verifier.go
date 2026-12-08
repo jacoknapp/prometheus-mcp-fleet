@@ -154,8 +154,10 @@ type Verifier struct {
 
 	// touchSem bounds background last-used writes; touchWG lets Close wait for
 	// them so a test or a shutdown does not race an in-flight store write.
-	touchSem chan struct{}
-	touchWG  sync.WaitGroup
+	touchSem    chan struct{}
+	touchWG     sync.WaitGroup
+	touchMu     sync.Mutex // serializes worker admission with Close
+	touchClosed bool
 }
 
 // New returns a Verifier configured by opts. It returns an error when Store or
@@ -211,11 +213,13 @@ func New(opts Options) (*Verifier, error) {
 	return v, nil
 }
 
-// Close waits for outstanding best-effort last-used writes to finish. It is
-// idempotent and does not stop the verifier from being
-// used afterwards; it exists so a composition root can shut the store down
-// without racing a background write.
+// Close stops scheduling best-effort last-used writes and waits for those
+// already started. It is idempotent. Authentication can still finish while
+// a listener shuts down.
 func (v *Verifier) Close() {
+	v.touchMu.Lock()
+	v.touchClosed = true
+	v.touchMu.Unlock()
 	v.touchWG.Wait()
 }
 
@@ -424,6 +428,11 @@ func (v *Verifier) syncEpoch(ctx context.Context) (uint64, error) {
 // an approximate last-used timestamp is worth less than a bounded goroutine
 // count.
 func (v *Verifier) touch(ctx context.Context, kid string, now time.Time) {
+	v.touchMu.Lock()
+	defer v.touchMu.Unlock()
+	if v.touchClosed {
+		return
+	}
 	select {
 	case v.touchSem <- struct{}{}:
 	default:

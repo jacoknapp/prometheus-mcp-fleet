@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
 	"sync"
 	"time"
 
@@ -38,11 +37,7 @@ var osHostname = os.Hostname
 // What survives from the old listener is the part that was never about TLS:
 // the revocation predicate, consulted on every connection.
 func (h *hub) newTunnelServer(ctx context.Context) (*wstun.Server, error) {
-	// One predicate, shared with the revocation enforcer. Building a second
-	// here would mean two independent pollers of the state Secret, two caches
-	// and two epochs -- so the handshake and the eviction sweep could disagree
-	// about whether a certificate is revoked, which is the one thing they must
-	// not do.
+	// The handshake and session enforcer share one cached revocation list.
 	revoked, err := h.revocationPredicate(ctx)
 	if err != nil {
 		return nil, err
@@ -110,10 +105,8 @@ func (h *hub) advertisedReplicas(peers *peerCounter) func() int {
 //
 // It is cached rather than read from the store per handshake: a handshake is on
 // the hot path for reconnecting spokes, and a fleet-wide reconnect after a hub
-// restart would otherwise hammer the credential store at exactly the moment it
-// is least welcome. The cache is refreshed on a short timer and immediately
-// whenever the revocation epoch moves, so a revocation takes effect within one
-// refresh interval at worst.
+// restart would otherwise hammer the credential store. The cache checks the
+// epoch on a short timer and installs committed local revocations immediately.
 func (h *hub) revokedSerials(ctx context.Context) (func(serial string) bool, error) {
 	d := &revocationCache{store: h.store, ttl: 30 * time.Second}
 	if h.metrics != nil {
@@ -125,10 +118,12 @@ func (h *hub) revokedSerials(ctx context.Context) (func(serial string) bool, err
 	// The enforcer ticks this on its own timer, so the list and its
 	// staleness gauge stay current on a replica no spoke has dialed.
 	h.revocationRefresh = func(ctx context.Context) { _ = d.refresh(ctx) }
+	h.recordRevocation = d.record
+	h.lookupRevocation = d.lookup
 	return d.isRevoked, nil
 }
 
-// revocationCache holds the revoked-serial set with a short time to live.
+// revocationCache holds the latest revocation records for admission and enforcement.
 type revocationCache struct {
 	store store.Store
 	ttl   time.Duration
@@ -139,17 +134,41 @@ type revocationCache struct {
 	refreshed func(time.Time)
 
 	mu       sync.RWMutex
-	serials  []string
+	revoked  map[string]store.RevokedCert
 	epoch    uint64
 	fetched  time.Time
 	refreshM sync.Mutex
+}
+
+// record publishes a locally committed revocation without extending the TTL.
+func (c *revocationCache) record(revocation store.RevokedCert) store.RevokedCert {
+	// Let any in-progress refresh install its snapshot first. It may have
+	// read the store before the revocation committed.
+	c.refreshM.Lock()
+	defer c.refreshM.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	serial := revocation.Serial
+	if existing, ok := c.revoked[serial]; ok && !existing.Superseded && revocation.Superseded {
+		// A delayed confirmation callback cannot undo an admin escalation.
+		return existing
+	}
+	c.revoked[serial] = revocation
+	return revocation
+}
+
+func (c *revocationCache) lookup(serial string) (store.RevokedCert, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	revocation, ok := c.revoked[serial]
+	return revocation, ok
 }
 
 // isRevoked reports whether the hex serial has been revoked.
 func (c *revocationCache) isRevoked(serial string) bool {
 	c.mu.RLock()
 	fresh := time.Since(c.fetched) < c.ttl
-	revoked := slices.Contains(c.serials, serial)
+	_, revoked := c.revoked[serial]
 	c.mu.RUnlock()
 
 	if revoked || fresh {
@@ -164,26 +183,17 @@ func (c *revocationCache) isRevoked(serial string) bool {
 	//nolint:contextcheck // no inheritable context exists at this call site; see above.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := c.refresh(ctx); err != nil {
-		// Serve the last good data rather than failing the handshake: a store
-		// outage must not disconnect the entire fleet. Be precise about what
-		// that trades away -- for a serial revoked DURING the outage this is
-		// fail-OPEN, and the documented revocation bound holds only while
-		// refreshes succeed. That is why refresh success is exported as
-		// promfleet_hub_revocation_refresh_timestamp_seconds and alerted on:
-		// the operator gets "revocations are not landing on this replica" as
-		// a page, instead of as a forensic discovery. The certificate
-		// lifetime remains the outer backstop.
-		return revoked
-	}
-
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return slices.Contains(c.serials, serial)
+	// A store outage leaves the last good snapshot in effect. A revocation
+	// written elsewhere is enforced when reads recover. The refresh metric
+	// exposes this gap and the leaf lifetime remains the backstop for new
+	// connections.
+	_ = c.refresh(ctx)
+	_, revoked = c.lookup(serial)
+	return revoked
 }
 
-// refresh reloads the revoked-serial set, dropping entries whose certificates
-// have expired anyway.
+// refresh reloads revocations through their retention window. An expired
+// leaf may still have a session that authenticated before expiry.
 func (c *revocationCache) refresh(ctx context.Context) error {
 	c.refreshM.Lock()
 	defer c.refreshM.Unlock()
@@ -223,16 +233,13 @@ func (c *revocationCache) refresh(ctx context.Context) error {
 		return err
 	}
 	now := time.Now()
-	serials := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if !e.NotAfter.IsZero() && now.After(e.NotAfter) {
-			continue // the certificate expired; revocation is moot
-		}
-		serials = append(serials, e.Serial)
+	revoked := make(map[string]store.RevokedCert, len(entries))
+	for _, entry := range entries {
+		revoked[entry.Serial] = entry
 	}
 
 	c.mu.Lock()
-	c.serials, c.epoch, c.fetched = serials, epoch, now
+	c.revoked, c.epoch, c.fetched = revoked, epoch, now
 	c.mu.Unlock()
 	if c.refreshed != nil {
 		c.refreshed(now)
@@ -242,10 +249,8 @@ func (c *revocationCache) refresh(ctx context.Context) error {
 
 // revocationPredicate returns the shared revocation check, building it once.
 //
-// It is consulted on every tunnel handshake and by the enforcer that evicts
-// live sessions, and they must read the same list: a handshake that admits a
-// certificate the enforcer is about to evict, or the reverse, is a flapping
-// spoke nobody can explain.
+// It is consulted on every tunnel handshake. The session enforcer reads
+// the same cache to choose how each revoked certificate's sessions end.
 func (h *hub) revocationPredicate(ctx context.Context) (func(serial string) bool, error) {
 	if h.isRevoked != nil {
 		return h.isRevoked, nil

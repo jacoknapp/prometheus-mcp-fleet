@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -22,21 +23,30 @@ import (
 const defaultChunkBytes = 64 << 10
 
 // spokeServer is the gRPC service the spoke serves over the connection it
-// dialled. It is a thin bridge onto tunnel.Handler and holds no state beyond
-// its configuration, so it is safe for unlimited concurrent streams.
+// dialled. Each RPC bridges to tunnel.Handler or signals registration. It
+// supports concurrent streams on the same connection.
 type spokeServer struct {
 	fleetv1.UnimplementedSpokeServiceServer
 
-	h          tunnel.Handler
-	generation int64
-	chunkBytes int
+	h              tunnel.Handler
+	generation     int64
+	chunkBytes     int
+	registered     chan struct{}
+	registeredOnce sync.Once
+}
+
+// Registered implements fleetv1.SpokeServiceServer.
+func (s *spokeServer) Registered(context.Context, *fleetv1.RegisteredRequest) (*fleetv1.RegisteredResponse, error) {
+	if s.registered != nil {
+		s.registeredOnce.Do(func() { close(s.registered) })
+	}
+	return &fleetv1.RegisteredResponse{}, nil
 }
 
 // Describe implements fleetv1.SpokeServiceServer.
 //
 // The reply's started_at_unix_nano is stamped from the dialer's configured
-// generation, not from whatever the facts collector produced: process start
-// time belongs to the process, and the hub uses it to break reconnect races.
+// generation so the hub orders reconnects and credential changes consistently.
 func (s *spokeServer) Describe(ctx context.Context, in *fleetv1.DescribeRequest) (*fleetv1.DescribeResponse, error) {
 	facts, err := s.h.Describe(ctx, in.GetKnownFingerprint())
 	if err != nil {

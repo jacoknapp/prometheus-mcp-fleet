@@ -24,6 +24,10 @@ service SpokeService {
   // is opaque to the spoke: it never parses Prometheus JSON, which keeps the
   // spoke tiny and forward-compatible with Thanos/Mimir/Cortex query APIs.
   rpc Proxy(ProxyRequest) returns (stream ProxyChunk);
+
+  // Registered tells a spoke that this connection can now serve routed calls.
+  // The spoke requests it in the WebSocket handshake. Delivery is idempotent.
+  rpc Registered(RegisteredRequest) returns (RegisteredResponse);
 }
 
 message DescribeRequest {
@@ -56,8 +60,9 @@ message ClusterFacts {
   string agent_version = 5;
   // Hub<->spoke wire protocol version, e.g. "v1".
   string protocol_version = 6;
-  // Spoke process start time. Used as the session generation so a stale
-  // reconnect can never displace a newer one.
+  // Session generation, initialized from the spoke's process start time in
+  // Unix nanoseconds. Newer spokes advance it when publishing a replacement
+  // certificate so a delayed reconnect cannot displace that generation.
   int64 started_at_unix_nano = 7;
   // Unix seconds at which the expensive facts below were last recomputed.
   int64 collected_at_unix = 8;
@@ -148,3 +153,6 @@ message ResponseTrail {
   // Set when the spoke could not complete the upstream call.
   string error = 5;
 }
+
+message RegisteredRequest {}
+message RegisteredResponse {}

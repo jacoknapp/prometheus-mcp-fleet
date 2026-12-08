@@ -90,6 +90,12 @@ type ClusterFailure struct {
 	Retryable bool `json:"retryable,omitempty"`
 }
 
+const (
+	coverageExplicit  = "explicitClusters"
+	coverageLocal     = "localRegistry"
+	localCoverageNote = " Coverage includes only clusters visible to this credential on this hub replica. Other replicas may see additional clusters."
+)
+
 // Coverage is the accounting that stops a model reporting a partial fan-out as
 // a complete one.
 //
@@ -97,6 +103,8 @@ type ClusterFailure struct {
 // statement that 5 are missing, will report a minimum and will be wrong. This
 // object, and the preamble beside it, exist entirely to prevent that.
 type Coverage struct {
+	// Basis identifies the source of the requested membership.
+	Basis string `json:"basis"`
 	// Requested is how many clusters were selected.
 	Requested int `json:"requested,omitempty"`
 	// OK is how many answered.
@@ -340,7 +348,11 @@ func (t *Tools) fanoutQuery(
 			Code: f.Code, Message: f.Message,
 		}})
 	}
-	t.accountCoverage(out, targets, results, failures)
+	basis := coverageLocal
+	if len(in.Clusters) > 0 {
+		basis = coverageExplicit
+	}
+	t.accountCoverage(out, basis, targets, results, failures)
 
 	if !out.Coverage.Complete && onError == OnErrorFail {
 		e := newError(CodeAllClustersFailed,
@@ -388,7 +400,15 @@ func allClustersFailed(out *FanoutQueryOut, query string) *ToolError {
 func (t *Tools) selectClusters(
 	p *fleet.Principal, in FanoutQueryIn, maxClusters int,
 ) ([]fleet.Cluster, []ClusterFailure, *ToolError) {
-	visible := t.clusters.Visible(p)
+	var expected []string
+	if len(in.Clusters) == 0 {
+		expected = t.expectedClusters
+	}
+	visible, ready := t.clusters.VisibleIfConnected(p, expected)
+	if !ready {
+		return nil, nil, newError(CodeInventoryNotReady, "this hub replica is waiting for spoke connections", true).
+			WithHint("Retry the query, or pass an explicit clusters list to request per-cluster coverage.")
+	}
 	byID := make(map[string]fleet.Cluster, len(visible))
 	for _, c := range visible {
 		byID[c.ID] = c
@@ -570,24 +590,25 @@ func (t *Tools) queryOne(
 		return fanoutResult{cluster: c.ID, err: malformed(c.ID, derr)}
 	}
 	res := fanoutResult{cluster: c.ID}
-	var vector render.Vector
-	var matrix render.Matrix
-	switch data.ResultType {
-	case "matrix":
-		if endpoint == promapi.EndpointQuery {
-			// A range-vector selector in instant mode. Merged as an empty
-			// vector this would read as "cluster answered, no series", which
-			// is the opposite of the truth.
-			return fanoutResult{cluster: c.ID, err: newError(CodeInvalidArgument,
-				"that expression returns a range vector; use mode \"range\" instead", false).
-				WithHint("Re-run with mode \"range\", or wrap the expression in a function " +
-					"such as rate(...) to get an instant vector.")}
-		}
-		m, err := render.DecodeMatrix(data.Result)
+	warnings := slices.Concat(env.Warnings, env.Infos)
+	if endpoint == promapi.EndpointQueryRange {
+		matrix, err := decodeRangeResult(data)
 		if err != nil {
 			return fanoutResult{cluster: c.ID, err: malformed(c.ID, err)}
 		}
-		matrix = m
+		res.rangeResult = *render.EncodeRange(render.RangeInput{
+			Matrix: matrix, Start: encoding.start, End: encoding.end,
+			Step: encoding.step, Warnings: warnings,
+		}, render.Options{MaxSeries: encoding.maxSeries, TokenCeiling: -1})
+		return res
+	}
+
+	var vector render.Vector
+	switch data.ResultType {
+	case "matrix":
+		return fanoutResult{cluster: c.ID, err: newError(CodeInvalidArgument,
+			"that expression returns a range vector that instant fan-out cannot merge", false).
+			WithHint("%s", rangeVectorHint)}
 	case "scalar":
 		// A scalar is a one-sample vector with no labels, and that is how it
 		// merges: one row per cluster. Before this branch a scalar expression
@@ -609,17 +630,9 @@ func (t *Tools) queryOne(
 		}
 		vector = v
 	}
-	warnings := slices.Concat(env.Warnings, env.Infos)
-	if endpoint == promapi.EndpointQueryRange {
-		res.rangeResult = *render.EncodeRange(render.RangeInput{
-			Matrix: matrix, Start: encoding.start, End: encoding.end,
-			Step: encoding.step, Warnings: warnings,
-		}, render.Options{MaxSeries: encoding.maxSeries, TokenCeiling: -1})
-	} else {
-		res.instant = *render.EncodeInstant(render.InstantInput{
-			Vector: vector, ResultType: "vector", Warnings: warnings,
-		}, render.Options{MaxItems: encoding.maxSeries, TokenCeiling: -1})
-	}
+	res.instant = *render.EncodeInstant(render.InstantInput{
+		Vector: vector, ResultType: "vector", Warnings: warnings,
+	}, render.Options{MaxItems: encoding.maxSeries, TokenCeiling: -1})
 	return res
 }
 
@@ -777,10 +790,10 @@ func prefixWarnings(cluster string, in []string) []string {
 
 // accountCoverage fills the coverage report and the preamble.
 func (t *Tools) accountCoverage(
-	out *FanoutQueryOut, targets []fleet.Cluster, results []fanoutResult,
+	out *FanoutQueryOut, basis string, targets []fleet.Cluster, results []fanoutResult,
 	preFailures []ClusterFailure,
 ) {
-	cov := Coverage{Requested: len(targets) + len(preFailures)}
+	cov := Coverage{Basis: basis, Requested: len(targets) + len(preFailures)}
 	pc := PerCluster{}
 	for _, r := range results {
 		switch {
@@ -811,22 +824,28 @@ func (t *Tools) accountCoverage(
 	out.PerCluster = pc
 
 	if cov.Complete {
-		out.Preamble = fmt.Sprintf("Complete result: all %d clusters answered.", cov.OK)
-		return
+		out.Preamble = fmt.Sprintf("Complete result: all %d selected clusters answered.", cov.OK)
+	} else {
+		out.Preamble = fmt.Sprintf(
+			"Partial result: %d of %d clusters. Conclusions may be incomplete; %d failed and "+
+				"%d timed out. Do not report a fleet-wide minimum, maximum or ranking as "+
+				"complete without saying which clusters are missing.",
+			cov.OK, cov.Requested, cov.Failed, cov.TimedOut)
 	}
-	out.Preamble = fmt.Sprintf(
-		"Partial result: %d of %d clusters. Conclusions may be incomplete; %d failed and "+
-			"%d timed out. Do not report a fleet-wide minimum, maximum or ranking as "+
-			"complete without saying which clusters are missing.",
-		cov.OK, cov.Requested, cov.Failed, cov.TimedOut)
+	if basis == coverageLocal {
+		out.Preamble += localCoverageNote
+	}
 }
 
 // alignUp rounds t up to the next multiple of step since the Unix epoch.
 func alignUp(t time.Time, step time.Duration) time.Time {
-	sec := int64(step.Seconds())
-	rem := t.Unix() % sec
-	if rem == 0 {
-		return time.Unix(t.Unix(), 0).UTC()
+	// time.Truncate uses year 1 as its origin. Shift that grid so the Unix
+	// epoch is a boundary, even when step does not divide a whole second.
+	epoch := time.Unix(0, 0)
+	offset := epoch.Sub(epoch.Truncate(step))
+	floor := t.Add(-offset).Truncate(step).Add(offset)
+	if floor.Before(t) {
+		floor = floor.Add(step)
 	}
-	return time.Unix(t.Unix()-rem+sec, 0).UTC()
+	return floor.UTC()
 }

@@ -6,6 +6,7 @@ package spoke
 import (
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -294,7 +295,7 @@ func (c *testCA) verify(chain []*x509.Certificate) (tunnel.Identity, error) {
 
 // identityOver mints an identity whose certificate is valid across an explicit
 // window, so a pinned clock can be placed anywhere in its life.
-func (c *testCA) identityOver(t *testing.T, clusterID string, notBefore, notAfter time.Time) *Identity {
+func (c *testCA) identityOver(t *testing.T, clusterID string, notBefore, notAfter time.Time, extensions ...pkix.Extension) *Identity {
 	t.Helper()
 
 	key, keyPEM, err := generateKey()
@@ -306,13 +307,13 @@ func (c *testCA) identityOver(t *testing.T, clusterID string, notBefore, notAfte
 		t.Fatalf("serial: %v", err)
 	}
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkixName("spoke:" + clusterID),
-		NotBefore:    notBefore,
-		NotAfter:     notAfter,
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		URIs:         []*url.URL{{Scheme: "pmf", Host: trustDomain, Path: "/spoke/" + clusterID}},
+		SerialNumber: serial, ExtraExtensions: extensions,
+		Subject:     pkixName("spoke:" + clusterID),
+		NotBefore:   notBefore,
+		NotAfter:    notAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:        []*url.URL{{Scheme: "pmf", Host: trustDomain, Path: "/spoke/" + clusterID}},
 	}, c.cert, key.Public(), c.key)
 	if err != nil {
 		t.Fatalf("create spoke certificate: %v", err)

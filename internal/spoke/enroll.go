@@ -75,6 +75,12 @@ type renewRequest struct {
 	Nonce     []byte   `json:"nonce"`
 }
 
+type confirmRenewRequest struct {
+	Chain     [][]byte `json:"chain"`
+	Signature []byte   `json:"signature"`
+	Nonce     []byte   `json:"nonce"`
+}
+
 // enrollResponse is the hub's reply.
 type enrollResponse struct {
 	Certificate string `json:"certificate"`
@@ -192,6 +198,39 @@ func (e *enroller) renew(ctx context.Context, current *Identity) (*Identity, err
 	return e.assemble(keyPEM, resp)
 }
 
+// confirmRenewal uses the persisted replacement key to authorize retirement
+// of the predecessor. An interrupted confirmation is safe to retry.
+func (e *enroller) confirmRenewal(ctx context.Context, current *Identity) error {
+	signer, ok := current.Certificate.PrivateKey.(crypto.Signer)
+	if !ok {
+		return fmt.Errorf("%w: the replacement key of type %T cannot sign a confirmation", ErrEnrollRejected, current.Certificate.PrivateKey)
+	}
+	client, err := e.httpClient()
+	if err != nil {
+		return err
+	}
+	challenge, err := e.challenge(ctx, client)
+	if err != nil {
+		return err
+	}
+	sig, err := certproof.Sign(signer, challenge.Nonce, certproof.ConfirmRenewProtocolVersion,
+		clusterIDFromCert(current.Leaf), certproof.CertificateBinding(current.Leaf.Raw))
+	if err != nil {
+		return fmt.Errorf("sign renewal confirmation: %w", err)
+	}
+	const path = "/renew/confirm"
+	status, reply, err := e.postJSON(ctx, client, path, "", confirmRenewRequest{
+		Chain: current.Certificate.Certificate, Signature: sig, Nonce: challenge.Nonce,
+	})
+	if err != nil {
+		return err
+	}
+	if status != http.StatusNoContent {
+		return e.statusError(path, status, reply)
+	}
+	return nil
+}
+
 // challenge fetches the nonce a renewal must sign.
 //
 // The challenge is not a credential and carries no authorization: it is a value
@@ -238,15 +277,35 @@ func (e *enroller) challenge(ctx context.Context, client *http.Client) (*renewCh
 func (e *enroller) post(
 	ctx context.Context, client *http.Client, path, token string, payload any,
 ) (*enrollResponse, error) {
+	status, reply, err := e.postJSON(ctx, client, path, token, payload)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK && status != http.StatusCreated {
+		return nil, e.statusError(path, status, reply)
+	}
+	var out enrollResponse
+	if err := json.Unmarshal(reply, &out); err != nil {
+		return nil, fmt.Errorf("decode %s response: %w", path, err)
+	}
+	if out.Certificate == "" {
+		return nil, fmt.Errorf("%w: response carried no certificate", ErrEnrollRejected)
+	}
+	return &out, nil
+}
+
+func (e *enroller) postJSON(
+	ctx context.Context, client *http.Client, path, token string, payload any,
+) (int, []byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("encode request: %w", err)
+		return 0, nil, fmt.Errorf("encode request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimSuffix(e.apiURL, "/")+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return 0, nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", e.userAgent)
@@ -256,27 +315,15 @@ func (e *enroller) post(
 
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("post %s: %w", path, err)
+		return 0, nil, fmt.Errorf("post %s: %w", path, err)
 	}
 	defer func() { _ = res.Body.Close() }()
 
 	reply, err := io.ReadAll(io.LimitReader(res.Body, maxEnrollResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read %s response: %w", path, err)
+		return 0, nil, fmt.Errorf("read %s response: %w", path, err)
 	}
-
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusCreated {
-		return nil, e.statusError(path, res.StatusCode, reply)
-	}
-
-	var out enrollResponse
-	if err := json.Unmarshal(reply, &out); err != nil {
-		return nil, fmt.Errorf("decode %s response: %w", path, err)
-	}
-	if out.Certificate == "" {
-		return nil, fmt.Errorf("%w: response carried no certificate", ErrEnrollRejected)
-	}
-	return &out, nil
+	return res.StatusCode, reply, nil
 }
 
 // statusError turns a non-2xx reply into an actionable error. The distinction
@@ -367,6 +414,11 @@ func (e *enroller) httpClient() (*http.Client, error) {
 			IdleConnTimeout:       30 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 20 * time.Second,
+		},
+		// Enrollment and renewal target the configured hub. Refuse redirects
+		// before the client can forward a bearer token or proof to a new URL.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}, nil
 }

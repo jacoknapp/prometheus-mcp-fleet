@@ -60,14 +60,13 @@ type RevokedCert struct {
 	Serial string `json:"serial"`
 	// RevokedAt is when the revocation took effect.
 	RevokedAt time.Time `json:"revokedAt"`
-	// NotAfter is the certificate's own expiry. Once it has passed, the
-	// revocation carries no information -- the certificate is invalid on its
-	// own terms -- so callers may prune the entry. The store never prunes on
-	// its own, because deciding when a CRL entry may be dropped depends on
-	// clock skew tolerance the store does not know about.
+	// NotAfter is the certificate's own expiry. A retired leaf can still be
+	// presented at /renew through the configured grace, so pruning uses both.
 	NotAfter time.Time `json:"notAfter"`
 	// Reason is a short audit string, e.g. "spoke decommissioned".
 	Reason string `json:"reason,omitempty"`
+	// Superseded marks routine retirement after confirmation of the replacement.
+	Superseded bool `json:"superseded,omitempty"`
 }
 
 // Store is the hub's persistence boundary for credential material.
@@ -104,12 +103,10 @@ type Store interface {
 	// unrecognised class yields an empty slice rather than an error.
 	ListKeys(ctx context.Context, class fleet.KeyClass) ([]*fleet.Key, error)
 
-	// Prune drops records that can no longer affect any decision -- expired
-	// credentials and revocation entries for certificates that have expired
-	// anyway -- keeping each for retain past the moment it stopped mattering.
-	// It returns what it removed. See [State.Prune] for the rules, and in
-	// particular for why a credential with no expiry is never dropped.
-	Prune(ctx context.Context, retain time.Duration) (PruneResult, error)
+	// Prune retains routine certificate retirements through renewGrace past
+	// leaf expiry. All other records keep the additional auditRetention.
+	// See [State.Prune] for protected records.
+	Prune(ctx context.Context, auditRetention, renewGrace time.Duration) (PruneResult, error)
 
 	// ReplaceKey atomically stores fresh and revokes oldKID with the given
 	// reason: one mutation, so a rotation can never half-happen. It returns
@@ -150,7 +147,14 @@ type Store interface {
 	// RevokeCert adds or replaces a certificate revocation list entry and
 	// bumps the epoch. Replacing rather than rejecting a duplicate serial
 	// keeps re-revocation from failing an otherwise correct decommission.
+	// An operator revocation preserves a superseded certificate's signed
+	// expiry when it extends retention beyond the operator's estimate.
 	RevokeCert(ctx context.Context, rc RevokedCert) error
+
+	// ConfirmRenewal checks replacement revocation and retires its signed
+	// predecessor in the same mutation. It returns the effective predecessor
+	// record, preserving any previous operator revocation and audit data.
+	ConfirmRenewal(ctx context.Context, replacement string, previous RevokedCert) (RevokedCert, error)
 
 	// ListRevokedCerts returns every revocation entry in ascending serial
 	// order, including entries whose NotAfter has passed. Callers may prune

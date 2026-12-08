@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"net/url"
 	"time"
+
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/certproof"
 )
 
 // RSA key sizes accepted in a spoke CSR.
@@ -59,6 +61,20 @@ func (c *CA) SpokeURI(clusterID string) *url.URL {
 // The returned certificate never outlives the CA certificate; its NotAfter is
 // clamped to the CA's.
 func (c *CA) IssueSpokeFromCSR(csrDER []byte, clusterID string) (certPEM []byte, cert *x509.Certificate, err error) {
+	return c.issueSpokeFromCSR(csrDER, clusterID, nil)
+}
+
+// RenewSpokeFromCSR issues the replacement for a verified predecessor. The
+// signed extension comes from that predecessor, independently of the CSR.
+func (c *CA) RenewSpokeFromCSR(csrDER []byte, clusterID string, previous *x509.Certificate) ([]byte, *x509.Certificate, error) {
+	ext, err := certproof.PredecessorExtension(previous)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode predecessor: %w", err)
+	}
+	return c.issueSpokeFromCSR(csrDER, clusterID, []pkix.Extension{ext})
+}
+
+func (c *CA) issueSpokeFromCSR(csrDER []byte, clusterID string, extensions []pkix.Extension) ([]byte, *x509.Certificate, error) {
 	if !ValidClusterID(clusterID) {
 		return nil, nil, fmt.Errorf("%w: %q", ErrInvalidClusterID, clusterID)
 	}
@@ -74,6 +90,7 @@ func (c *CA) IssueSpokeFromCSR(csrDER []byte, clusterID string) (certPEM []byte,
 	}
 
 	tmpl := &x509.Certificate{
+		ExtraExtensions:       extensions,
 		Subject:               pkix.Name{CommonName: "spoke:" + clusterID},
 		URIs:                  []*url.URL{c.SpokeURI(clusterID)},
 		KeyUsage:              x509.KeyUsageDigitalSignature,

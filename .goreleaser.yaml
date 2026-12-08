@@ -207,17 +207,16 @@ release:
 
     ## Helm charts
 
-    ```
-    helm install prometheus-mcp-hub   oci://ghcr.io/jacoknapp/charts/prometheus-mcp-hub
-    helm install prometheus-mcp-spoke oci://ghcr.io/jacoknapp/charts/prometheus-mcp-spoke
-    ```
+    Follow the [deployment quickstart](https://github.com/jacoknapp/prometheus-mcp-fleet/blob/v{{ .Version }}/docs/deployment/quickstart.md)
+    to configure the hub and enroll the spoke. Add `--version {{ .Version }}` to each
+    OCI chart install or upgrade to select this release.
 
-    Images and charts are signed keyless with cosign. Verify before you deploy:
+    Images and charts are signed keyless. Verify with cosign v3 before deploying.
 
     ```
     cosign verify ghcr.io/jacoknapp/prometheus-mcp-fleet/hub:{{ .Version }} \
       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-      --certificate-identity-regexp '^https://github.com/jacoknapp/prometheus-mcp-fleet/\.github/workflows/.+@refs/tags/v.+$'
+      --certificate-identity 'https://github.com/jacoknapp/prometheus-mcp-fleet/.github/workflows/release.yml@refs/tags/v{{ .Version }}'
     ```
 
     {{- if .Prerelease }}

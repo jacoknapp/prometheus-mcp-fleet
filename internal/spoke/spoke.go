@@ -13,8 +13,8 @@
 //
 //	load or obtain an identity  ->  start the admin listener  ->  dial every hub
 //	endpoint concurrently, each with its own backoff  ->  serve Prometheus
-//	requests and cluster facts over those tunnels  ->  renew the certificate at
-//	half its lifetime  ->  drain on SIGTERM.
+//	requests and cluster facts over those tunnels  ->  rotate the certificate
+//	daily  ->  drain on SIGTERM.
 package spoke
 
 import (
@@ -34,6 +34,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/certproof"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/clusterfacts"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/config"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/httpx"
@@ -47,11 +48,6 @@ import (
 // protocolVersion is the hub<->spoke wire contract this build speaks. The hub
 // supports the previous minor, because 100 clusters never upgrade in lockstep.
 const protocolVersion = "v1"
-
-// renewAtFraction is the point in a certificate's life at which the spoke
-// renews. Half life leaves a full half-lifetime of retries before anything
-// breaks.
-const renewAtFraction = 0.5
 
 // renewCheckInterval is how often the renewal decision is re-evaluated. The
 // decision itself is cheap; the jitter is what matters.
@@ -242,13 +238,18 @@ type spoke struct {
 	// timing holds the loop periods; see [newTimings].
 	timing timings
 
-	prom      *promclient.Client
-	facts     *clusterfacts.Collector
-	store     identityStore
-	enroller  *enroller
-	identity  atomic.Pointer[Identity]
-	reconnect chan struct{} // closed and replaced to force every dialer to redial
-	mu        sync.Mutex
+	prom     *promclient.Client
+	facts    *clusterfacts.Collector
+	store    identityStore
+	enroller *enroller
+	identity atomic.Pointer[Identity]
+	// reconnect wakes endpoint supervisors to start replacement dialers. The
+	// existing tunnels serve until the hub finishes their handoff.
+	reconnect     chan struct{}
+	tunnelChanged chan struct{}
+	mu            sync.Mutex
+	generation    int64
+	coverages     map[string]*coverage
 }
 
 func (s *spoke) run(ctx context.Context, registry prometheusRegistry) error {
@@ -320,6 +321,7 @@ func (s *spoke) run(ctx context.Context, registry prometheusRegistry) error {
 		userAgent: "prometheus-mcp-spoke/" + s.build.Version,
 	}
 	s.reconnect = make(chan struct{})
+	s.tunnelChanged = make(chan struct{}, 1)
 
 	if err := s.establishIdentity(ctx); err != nil {
 		return err
@@ -425,6 +427,7 @@ func (s *spoke) establishIdentity(ctx context.Context) error {
 				break
 			}
 			if serr := s.store.Save(ctx, renewed.KeyPEM, renewed.CertPEM, renewed.CABundle); serr != nil {
+				s.identityUnpersisted.Store(true)
 				s.logger.ErrorContext(ctx, "could not persist the renewed identity", "error", serr)
 			}
 			s.setIdentity(renewed)
@@ -475,10 +478,10 @@ func (s *spoke) establishIdentity(ctx context.Context) error {
 		return err
 	}
 	if err := s.store.Save(ctx, id.KeyPEM, id.CertPEM, id.CABundle); err != nil {
-		// Not fatal: the spoke can run on an unsaved identity, it will just
-		// need to enrol again after a restart. Failing here instead would
-		// redeem the token for nothing.
-		s.logger.ErrorContext(ctx, "could not persist the identity; a restart will need to enrol again",
+		// Keep using the issued identity while the renewal loop retries the
+		// write. The enrollment token may already have been consumed.
+		s.identityUnpersisted.Store(true)
+		s.logger.ErrorContext(ctx, "could not persist the identity; will retry",
 			"error", err)
 	}
 
@@ -493,6 +496,7 @@ func (s *spoke) establishIdentity(ctx context.Context) error {
 	// single certificate at startup rather than at the first renewal.
 	if stored := s.storedIdentity(ctx); stored != nil {
 		id = stored
+		s.identityUnpersisted.Store(false)
 	}
 	// The enrollment response's certificate is bound to s.cfg.ClusterID by the
 	// hub, but the Secret re-read above can surface a SIBLING's write -- and
@@ -590,15 +594,17 @@ func (s *spoke) storedIdentity(ctx context.Context) *Identity {
 
 // setIdentity publishes a new identity and updates the expiry gauge.
 func (s *spoke) setIdentity(id *Identity) {
+	s.mu.Lock()
+	s.generation = max(s.generation+1, s.started.UnixNano())
 	s.identity.Store(id)
+	s.mu.Unlock()
 	s.metrics.ClientCertExpiry.Set(id.Leaf.NotAfter.Sub(s.now()).Seconds())
 }
 
 // currentIdentity returns the identity in force.
 func (s *spoke) currentIdentity() *Identity { return s.identity.Load() }
 
-// signalReconnect tells every dialer to drop and redial, which is how a renewed
-// certificate reaches the tunnels.
+// signalReconnect wakes endpoint supervisors to dial the renewed certificate.
 func (s *spoke) signalReconnect() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -613,35 +619,78 @@ func (s *spoke) reconnectSignal() <-chan struct{} {
 	return s.reconnect
 }
 
-// renewLoop renews the client certificate at half its lifetime, with jitter so
-// that 100 spokes installed on the same afternoon do not all renew in the same
-// minute a fortnight later.
-func (s *spoke) renewLoop(ctx context.Context) error {
-	// Spread the first check too; a hub restart plus a synchronised fleet is
-	// exactly the thundering herd we are avoiding.
-	timer := time.NewTimer(jitter(s.timing.renewCheck))
-	defer timer.Stop()
+func (s *spoke) dialIdentity() (*Identity, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentIdentity(), s.generation
+}
 
-	for {
-		select {
-		case <-ctx.Done():
-			// Reported rather than swallowed, so that the one place which
-			// decides whether a cancelled context is a failure is [spoke.run].
-			return ctx.Err()
-		case <-timer.C:
+func (s *spoke) replacementReady(serial string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, endpoint := range s.cfg.HubEndpoints {
+		cov := s.coverages[endpoint]
+		if cov == nil || !cov.replacementReady(serial) {
+			return false
 		}
-		timer.Reset(jitter(s.timing.renewCheck))
+	}
+	return true
+}
 
+// renewalCheckDelay sets the interval before jitter. A third of the remaining
+// validity leaves time for another attempt even at the high end of the jitter
+// range. Use NotAfter rather than the full lifetime: NotBefore is backdated,
+// so a newly issued short-lived certificate can already be past its midpoint.
+func (s *spoke) renewalCheckDelay() time.Duration {
+	delay := s.timing.renewCheck
+	if s.identityUnpersisted.Load() {
+		delay = min(delay, time.Minute)
+	}
+	id := s.currentIdentity()
+	if id == nil || id.Leaf == nil {
+		return delay
+	}
+	remaining := id.Leaf.NotAfter.Sub(s.now())
+	if remaining <= 0 {
+		// Recovery can still succeed inside the hub's renewal grace period.
+		return min(delay, time.Minute)
+	}
+	return min(delay, max(time.Second, remaining/3))
+}
+
+// renewLoop persists the replacement before confirming retirement of its
+// predecessor. The signed predecessor survives a restart in the new leaf.
+func (s *spoke) renewLoop(ctx context.Context) error {
+	var confirmed *Identity
+	for {
 		id := s.currentIdentity()
+		delay := jitter(s.renewalCheckDelay())
+		if id != nil {
+			if id != confirmed && !s.identityUnpersisted.Load() {
+				if s.confirmIdentity(ctx, id) {
+					confirmed = id
+				} else {
+					delay = min(delay, time.Minute)
+				}
+			}
+			if untilDue := id.renewalAt().Sub(s.now()); untilDue > 0 {
+				delay = min(delay, untilDue)
+			} else {
+				delay = min(delay, time.Minute)
+			}
+		}
+		if !waitSpokeEvent(ctx, delay, s.tunnelChanged) {
+			return ctx.Err()
+		}
+		id = s.currentIdentity()
 		if id == nil {
 			continue
 		}
 		// An identity this pod minted but could not store is not settled: a
 		// sibling won the write, so the Secret holds a different certificate
 		// and the pool has two. Keep looking until one of them sticks, rather
-		// than waiting out half a certificate lifetime for the next renewal to
-		// notice. Both certificates are valid meanwhile, so this is
-		// convergence, not repair.
+		// than waiting for the next renewal. The previous certificate remains
+		// usable until a pod confirms the persisted replacement.
 		if s.identityUnpersisted.Load() {
 			if adopted := s.adoptStoredIdentity(ctx); adopted != nil {
 				s.setIdentity(adopted)
@@ -654,9 +703,11 @@ func (s *spoke) renewLoop(ctx context.Context) error {
 			if err := s.store.Save(ctx, id.KeyPEM, id.CertPEM, id.CABundle); err == nil {
 				s.identityUnpersisted.Store(false)
 				s.logger.InfoContext(ctx, "persisted the identity that had failed to save")
+				s.signalReconnect()
 			}
+			continue
 		}
-		if !id.NeedsRenewal(s.now(), renewAtFraction) {
+		if s.now().Before(id.renewalAt()) {
 			continue
 		}
 
@@ -672,6 +723,13 @@ func (s *spoke) renewLoop(ctx context.Context) error {
 			s.logger.InfoContext(ctx, "adopted a certificate renewed by another pod of this cluster",
 				"not_after", adopted.Leaf.NotAfter.Format(time.RFC3339))
 			s.signalReconnect()
+			continue
+		}
+		// Give retirement time to finish, but reserve a renewal window
+		// before expiry if a replica remains unreachable. A missing
+		// acknowledgement should not strand the healthy replicas.
+		reserve := min(24*time.Hour, id.Leaf.NotAfter.Sub(id.renewalAt())/2)
+		if id != confirmed && id.Leaf.NotAfter.Sub(s.now()) > reserve {
 			continue
 		}
 
@@ -710,6 +768,22 @@ func (s *spoke) renewLoop(ctx context.Context) error {
 			"not_after", renewed.Leaf.NotAfter.Format(time.RFC3339))
 		s.signalReconnect()
 	}
+}
+
+func (s *spoke) confirmIdentity(ctx context.Context, id *Identity) bool {
+	previous, _, renewed := certproof.RenewalPredecessor(id.Leaf)
+	if !renewed || id.Expired(s.now()) {
+		return true
+	}
+	if !s.replacementReady(id.Leaf.SerialNumber.Text(16)) {
+		return false
+	}
+	if err := s.enroller.confirmRenewal(ctx, id); err != nil {
+		s.logger.WarnContext(ctx, "could not confirm certificate rotation; will retry", "error", err)
+		return false
+	}
+	s.logger.InfoContext(ctx, "confirmed certificate rotation", "previous_serial", previous)
+	return true
 }
 
 // probeLoop keeps the readiness signal for the local Prometheus current. A dead
@@ -761,6 +835,12 @@ func (s *spoke) probeLoop(ctx context.Context) {
 // change would be more code and more risk than the memory is worth.
 func (s *spoke) superviseEndpoint(ctx context.Context, endpoint string) {
 	cov := newCoverage(len(s.cfg.HubEndpoints) <= 1)
+	s.mu.Lock()
+	if s.coverages == nil {
+		s.coverages = make(map[string]*coverage)
+	}
+	s.coverages[endpoint] = cov
+	s.mu.Unlock()
 	var wg sync.WaitGroup
 	// active counts live dial loops. A loop retires itself when the pool
 	// exceeds what coverage wants (see dialLoop), so after a hub scale-down
@@ -775,7 +855,8 @@ func (s *spoke) superviseEndpoint(ctx context.Context, endpoint string) {
 	s.health.Set(tunnelComponent(endpoint), false, "no tunnel established yet")
 
 	for ctx.Err() == nil {
-		for want := cov.dialers(); int(active.Load()) < want; {
+		changed := s.reconnectSignal()
+		for want := s.wantedDialers(cov); int(active.Load()) < want; {
 			active.Add(1)
 			wg.Add(1)
 			go func() {
@@ -784,14 +865,33 @@ func (s *spoke) superviseEndpoint(ctx context.Context, endpoint string) {
 				s.dialLoop(ctx, endpoint, cov, &active)
 			}()
 		}
-		// Re-check periodically rather than on a signal: the replica count
-		// arrives on a handshake that may be minutes away on a quiet fleet, and
-		// a poll this cheap is not worth the plumbing to avoid.
-		if !sleepCtx(ctx, s.timing.coverageInterval) {
+		// Poll for replica discovery and also wake immediately on rotation.
+		if !waitSpokeEvent(ctx, s.timing.coverageInterval, changed) {
 			break
 		}
 	}
 	wg.Wait()
+}
+
+func (s *spoke) wantedDialers(cov *coverage) int {
+	want := cov.dialers()
+	if id := s.currentIdentity(); id != nil {
+		want += cov.predecessorTunnels(id.Leaf.SerialNumber.Text(16))
+	}
+	return want
+}
+
+func waitSpokeEvent(ctx context.Context, delay time.Duration, event <-chan struct{}) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	case <-event:
+		return true
+	}
 }
 
 // redundantSearchMultiple bounds the fast pace's growth while coverage is
@@ -854,6 +954,7 @@ func (s *spoke) dialLoop(ctx context.Context, endpoint string, cov *coverage, ac
 	}
 
 	for ctx.Err() == nil {
+		changed := s.reconnectSignal()
 		connected := s.now()
 		reason := s.dialOnce(ctx, target, log, cov)
 		// No signal writes here: health and the tunnel_up gauge are derived
@@ -885,18 +986,21 @@ func (s *spoke) dialLoop(ctx context.Context, endpoint string, cov *coverage, ac
 			// coverage wants -- a hub scale-down, or a transient inflated
 			// count -- exiting here shrinks it without dropping anything.
 			// The supervisor respawns if coverage grows again.
-			if active != nil && int(active.Load()) > cov.dialers() {
-				log.InfoContext(ctx, "retiring a surplus dialer", "pool", active.Load(), "want", cov.dialers())
+			if want := s.wantedDialers(cov); active != nil && int(active.Load()) > want {
+				log.InfoContext(ctx, "retiring a surplus dialer", "pool", active.Load(), "want", want)
 				return
 			}
 			// The pace of a redundant redial depends on why it was redundant;
 			// see [redundantCeiling].
 			covered, want := cov.state()
+			if id := s.currentIdentity(); id != nil {
+				covered = cov.coveredWith(id.Leaf.SerialNumber.Text(16))
+			}
 			ceiling := redundantCeiling(covered, want, redundant,
 				s.cfg.ReconnectMinBackoff, s.cfg.ReconnectMaxBackoff, s.timing.coverageProbe)
 			delay := fullJitter(s.cfg.ReconnectMinBackoff, ceiling, redundant)
 			redundant++
-			if !sleepCtx(ctx, delay) {
+			if !waitSpokeEvent(ctx, delay, changed) {
 				return
 			}
 			continue
@@ -912,7 +1016,7 @@ func (s *spoke) dialLoop(ctx context.Context, endpoint string, cov *coverage, ac
 		delay := fullJitter(s.cfg.ReconnectMinBackoff, s.cfg.ReconnectMaxBackoff, attempt)
 		attempt++
 		log.WarnContext(ctx, "tunnel closed, reconnecting", "reason", reason, "in", delay.Round(time.Millisecond).String())
-		if !sleepCtx(ctx, delay) {
+		if !waitSpokeEvent(ctx, delay, changed) {
 			return
 		}
 	}
@@ -920,47 +1024,29 @@ func (s *spoke) dialLoop(ctx context.Context, endpoint string, cov *coverage, ac
 
 // dialOnce runs a single connection to exhaustion and returns why it ended.
 func (s *spoke) dialOnce(ctx context.Context, endpoint string, log *slog.Logger, cov *coverage) string {
-	// The signal is taken BEFORE the identity. A renewal publishes the new
-	// certificate and then fires the signal, so a dialer that read the
-	// identity first could see the old certificate, lose the race to the
-	// renewal, and then subscribe to the channel created AFTER the one it
-	// needed was closed -- and hold the tunnel open on the stale certificate
-	// until something else dropped it. Taken in this order, a renewal that
-	// lands in between either hands over the new identity or fires a signal
-	// this dialer is already holding.
-	sig := s.reconnectSignal()
-	id := s.currentIdentity()
+	id, generation := s.dialIdentity()
 	if id == nil {
 		return "no-identity"
 	}
+	serial := id.Leaf.SerialNumber.Text(16)
 
-	// A renewal closes this context so the tunnel is rebuilt with the new
-	// certificate rather than waiting out the old one.
-	dialCtx, cancel := context.WithCancel(ctx)
+	// A replacement has its own dialer. Bound this tunnel by its own leaf
+	// rather than cancelling it when the renewal loop publishes a new one.
+	dialCtx, cancel := context.WithDeadline(ctx, id.Leaf.NotAfter)
 	defer cancel()
 
-	// joined names the replica this connection registered against, so the
-	// deferred leave runs whether the tunnel ended cleanly, was cancelled, or
-	// never connected at all. Dial calls OnConnected synchronously before it
-	// serves and returns only once the connection is over, so this is written
-	// and read on the same goroutine.
-	joined := ""
+	// Dial serializes both callbacks and completes them before returning.
+	var joined, registered bool
+	var serverID string
 	// Set when this connection is dropped for landing on an already-covered
 	// replica, so the caller can tell a deliberate redial from a failure.
 	redundant := false
 	defer func() {
-		if joined != "" && cov != nil {
-			cov.leave(joined)
+		if joined {
+			cov.leave(serverID, serial, registered)
 			covered, _ := cov.state()
 			s.metrics.TunnelsCovered.WithLabelValues(endpoint).Set(float64(covered))
 			s.publishTunnelSignals(endpoint, cov)
-		}
-	}()
-	go func() {
-		select {
-		case <-sig:
-			cancel()
-		case <-dialCtx.Done():
 		}
 	}()
 
@@ -984,10 +1070,6 @@ func (s *spoke) dialOnce(ctx context.Context, endpoint string, log *slog.Logger,
 	// believes it. There is deliberately no separate "it returned nil" branch:
 	// classify already answers "closed" for a nil error, and a second place
 	// that knows that label is a second place for it to drift.
-	// serverID is captured by OnConnected and read after Dial returns, so the
-	// tunnel can be deregistered from coverage under the replica it was
-	// actually on. Dial calls OnConnected synchronously before serving and
-	// returns only after the connection ends, so there is no concurrent access.
 	reason := classify(wstun.Dial(dialCtx, wstun.ClientConfig{
 		URL:          endpoint,
 		Certificate:  id.Certificate,
@@ -997,14 +1079,23 @@ func (s *spoke) dialOnce(ctx context.Context, endpoint string, log *slog.Logger,
 		AgentVersion: s.build.Version,
 		Logger:       log,
 		InstanceID:   s.instanceID,
-		Generation:   s.started.UnixNano(),
+		Generation:   generation,
 		OnConnected: func(hub wstun.HubInfo) {
 			s.metrics.HubReplicas.WithLabelValues(endpoint).Set(float64(hub.Replicas))
 			if cov == nil {
 				return
 			}
-			duplicate := cov.join(hub.ServerID, hub.Replicas)
-			joined = hub.ServerID
+			if s.currentIdentity() != id || (cov.hasPredecessor(hub.ServerID, serial) &&
+				(!hub.RegistrationAck || s.identityUnpersisted.Load())) {
+				// Keep the serving tunnel until the replacement is durable
+				// and the hub supports draining the predecessor on attach.
+				log.DebugContext(dialCtx, "deferring replacement of serving tunnel", "hub_server_id", hub.ServerID)
+				redundant = true
+				cancel()
+				return
+			}
+			duplicate := cov.join(hub.ServerID, hub.Replicas, serial)
+			joined, serverID = true, hub.ServerID
 			covered, want := cov.state()
 			s.metrics.TunnelsCovered.WithLabelValues(endpoint).Set(float64(covered))
 			s.publishTunnelSignals(endpoint, cov)
@@ -1021,6 +1112,18 @@ func (s *spoke) dialOnce(ctx context.Context, endpoint string, log *slog.Logger,
 			}
 			log.InfoContext(dialCtx, "hub replica covered",
 				"hub_server_id", hub.ServerID, "covered", covered, "replicas", want)
+		},
+		OnRegistered: func(_ wstun.HubInfo) {
+			if joined {
+				cov.register(serverID, serial)
+				registered = true
+				if s.replacementReady(serial) {
+					select {
+					case s.tunnelChanged <- struct{}{}:
+					default:
+					}
+				}
+			}
 		},
 	}, s))
 	if redundant {
@@ -1153,14 +1256,23 @@ func (s *spoke) adoptStoredIdentity(ctx context.Context) *Identity {
 		s.logger.WarnContext(ctx, "stored identity is unusable; renewing instead", "error", err)
 		return nil
 	}
-	if stored.NeedsRenewal(s.now(), renewAtFraction) {
+	if !s.now().Before(stored.renewalAt()) {
 		// A sibling has not renewed yet, or wrote something no fresher than
 		// what this pod already has.
 		return nil
 	}
-	if current := s.currentIdentity(); current != nil &&
-		!stored.Leaf.NotAfter.After(current.Leaf.NotAfter) {
-		return nil
+	if current := s.currentIdentity(); current != nil {
+		if stored.Leaf.SerialNumber.Cmp(current.Leaf.SerialNumber) == 0 {
+			return nil
+		}
+		if !stored.Leaf.NotBefore.After(current.Leaf.NotBefore) && !stored.Leaf.NotAfter.After(current.Leaf.NotAfter) {
+			prior, _, _ := certproof.RenewalPredecessor(stored.Leaf)
+			currentPrior, _, _ := certproof.RenewalPredecessor(current.Leaf)
+			sameRotation := s.identityUnpersisted.Load() && prior != "" && prior == currentPrior
+			if !sameRotation && prior != current.Leaf.SerialNumber.Text(16) {
+				return nil
+			}
+		}
 	}
 	if err := s.assertOwnCluster(stored); err != nil {
 		// The startup paths refuse a foreign identity and exit; here the pod

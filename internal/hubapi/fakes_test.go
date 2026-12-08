@@ -294,9 +294,29 @@ func (f *fakeStore) RevokeCert(_ context.Context, rc RevokedCert) error {
 	if f.errRevokeCert != nil {
 		return f.errRevokeCert
 	}
-	f.revoked[rc.Serial] = rc
-	f.epoch++
-	return nil
+	st := store.State{RevokedCerts: f.revoked}
+	changed, err := st.RevokeCert(rc, time.Now)
+	if changed {
+		f.epoch++
+	}
+	return err
+}
+
+func (f *fakeStore) ConfirmRenewal(_ context.Context, replacement string, previous RevokedCert) (RevokedCert, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.errRevokeCert != nil {
+		return RevokedCert{}, f.errRevokeCert
+	}
+	st := store.State{RevokedCerts: f.revoked}
+	changed, err := st.ConfirmRenewal(replacement, previous, time.Now)
+	if err != nil {
+		return RevokedCert{}, err
+	}
+	if changed {
+		f.epoch++
+	}
+	return st.RevokedCerts[previous.Serial], nil
 }
 
 func (f *fakeStore) ListRevokedCerts(context.Context) ([]RevokedCert, error) {

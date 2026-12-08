@@ -25,6 +25,9 @@ import (
 // before a round trip rather than after one.
 const MaxPromQLBytes = promapi.MaxPromQLBytes
 
+const rangeVectorHint = "Wrap the range vector in a function such as last_over_time(up[5m]) " +
+	"to produce an instant vector. Use the resulting expression with query or query_range."
+
 // QueryIn is the argument object of query.
 type QueryIn struct {
 	// Cluster names the target.
@@ -141,11 +144,10 @@ func (t *Tools) query(
 	switch data.ResultType {
 	case "matrix":
 		return nil, newError(CodeInvalidArgument,
-			"that expression returns a range vector; use query_range instead", false).
+			"that expression returns a range vector that compact instant output cannot represent", false).
 			WithInput(map[string]any{
 				"cluster": c.ID, "query": render.ClipRunes(in.Query, 512)}).
-			WithHint("Call query_range with the same expression, or wrap it in a function " +
-				"such as rate(...) to get an instant vector.")
+			WithHint("%s", rangeVectorHint)
 	case "scalar":
 		pt, err := render.DecodeScalar(data.Result)
 		if err != nil {
@@ -365,15 +367,7 @@ func (t *Tools) queryRange(
 	if derr != nil {
 		return nil, malformed(c.ID, derr)
 	}
-	if data.ResultType != "matrix" {
-		return nil, newError(CodeInvalidArgument,
-			fmt.Sprintf("that expression returns a %s, not a range; use query instead",
-				render.ClipRunes(data.ResultType, 32)), false).
-			WithInput(map[string]any{
-				"cluster": c.ID, "query": render.ClipRunes(in.Query, 512)}).
-			WithHint("Call query with the same expression.")
-	}
-	matrix, err := render.DecodeMatrix(data.Result)
+	matrix, err := decodeRangeResult(data)
 	if err != nil {
 		return nil, malformed(c.ID, err)
 	}
@@ -400,6 +394,15 @@ func (t *Tools) queryRange(
 	out.Downsampled = &enc.Downsampled
 	out.Warnings = enc.Warnings
 	return out, nil
+}
+
+// The Prometheus range endpoint returns a matrix even when the expression is
+// scalar. A different response type indicates an upstream protocol error.
+func decodeRangeResult(data *render.QueryData) (render.Matrix, error) {
+	if data.ResultType != "matrix" {
+		return nil, fmt.Errorf("range query returned resultType %q, expected matrix", render.ClipRunes(data.ResultType, 32))
+	}
+	return render.DecodeMatrix(data.Result)
 }
 
 // resolveRange parses and bounds a start/end pair.

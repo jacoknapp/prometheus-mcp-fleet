@@ -157,8 +157,9 @@ type ClusterFacts struct {
 	AgentVersion string `protobuf:"bytes,5,opt,name=agent_version,json=agentVersion,proto3" json:"agent_version,omitempty"`
 	// Hub<->spoke wire protocol version, e.g. "v1".
 	ProtocolVersion string `protobuf:"bytes,6,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
-	// Spoke process start time. Used as the session generation so a stale
-	// reconnect can never displace a newer one.
+	// Session generation, initialized from the spoke's process start time in
+	// Unix nanoseconds. Newer spokes advance it when publishing a replacement
+	// certificate so a delayed reconnect cannot displace that generation.
 	StartedAtUnixNano int64 `protobuf:"varint,7,opt,name=started_at_unix_nano,json=startedAtUnixNano,proto3" json:"started_at_unix_nano,omitempty"`
 	// Unix seconds at which the expensive facts below were last recomputed.
 	CollectedAtUnix int64            `protobuf:"varint,8,opt,name=collected_at_unix,json=collectedAtUnix,proto3" json:"collected_at_unix,omitempty"`
@@ -858,6 +859,78 @@ func (x *ResponseTrail) GetError() string {
 	return ""
 }
 
+type RegisteredRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisteredRequest) Reset() {
+	*x = RegisteredRequest{}
+	mi := &file_fleet_v1_fleet_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisteredRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisteredRequest) ProtoMessage() {}
+
+func (x *RegisteredRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fleet_v1_fleet_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisteredRequest.ProtoReflect.Descriptor instead.
+func (*RegisteredRequest) Descriptor() ([]byte, []int) {
+	return file_fleet_v1_fleet_proto_rawDescGZIP(), []int{9}
+}
+
+type RegisteredResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisteredResponse) Reset() {
+	*x = RegisteredResponse{}
+	mi := &file_fleet_v1_fleet_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisteredResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisteredResponse) ProtoMessage() {}
+
+func (x *RegisteredResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_fleet_v1_fleet_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisteredResponse.ProtoReflect.Descriptor instead.
+func (*RegisteredResponse) Descriptor() ([]byte, []int) {
+	return file_fleet_v1_fleet_proto_rawDescGZIP(), []int{10}
+}
+
 var File_fleet_v1_fleet_proto protoreflect.FileDescriptor
 
 const file_fleet_v1_fleet_proto_rawDesc = "" +
@@ -947,10 +1020,14 @@ const file_fleet_v1_fleet_proto_rawDesc = "" +
 	"\x14upstream_duration_ms\x18\x02 \x01(\x03R\x12upstreamDurationMs\x12\x1c\n" +
 	"\ttruncated\x18\x03 \x01(\bR\ttruncated\x12\x1a\n" +
 	"\bwarnings\x18\x04 \x03(\tR\bwarnings\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error2\x8a\x01\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"\x13\n" +
+	"\x11RegisteredRequest\"\x14\n" +
+	"\x12RegisteredResponse2\xd3\x01\n" +
 	"\fSpokeService\x12A\n" +
 	"\bDescribe\x12\x19.fleet.v1.DescribeRequest\x1a\x1a.fleet.v1.DescribeResponse\x127\n" +
-	"\x05Proxy\x12\x16.fleet.v1.ProxyRequest\x1a\x14.fleet.v1.ProxyChunk0\x01B\xa4\x01\n" +
+	"\x05Proxy\x12\x16.fleet.v1.ProxyRequest\x1a\x14.fleet.v1.ProxyChunk0\x01\x12G\n" +
+	"\n" +
+	"Registered\x12\x1b.fleet.v1.RegisteredRequest\x1a\x1c.fleet.v1.RegisteredResponseB\xa4\x01\n" +
 	"\fcom.fleet.v1B\n" +
 	"FleetProtoP\x01ZGgithub.com/jacoknapp/prometheus-mcp-fleet/internal/gen/fleet/v1;fleetv1\xa2\x02\x03FXX\xaa\x02\bFleet.V1\xca\x02\bFleet\\V1\xe2\x02\x14Fleet\\V1\\GPBMetadata\xea\x02\tFleet::V1b\x06proto3"
 
@@ -966,34 +1043,38 @@ func file_fleet_v1_fleet_proto_rawDescGZIP() []byte {
 	return file_fleet_v1_fleet_proto_rawDescData
 }
 
-var file_fleet_v1_fleet_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_fleet_v1_fleet_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_fleet_v1_fleet_proto_goTypes = []any{
-	(*DescribeRequest)(nil),  // 0: fleet.v1.DescribeRequest
-	(*DescribeResponse)(nil), // 1: fleet.v1.DescribeResponse
-	(*ClusterFacts)(nil),     // 2: fleet.v1.ClusterFacts
-	(*KubernetesFacts)(nil),  // 3: fleet.v1.KubernetesFacts
-	(*PrometheusFacts)(nil),  // 4: fleet.v1.PrometheusFacts
-	(*ProxyRequest)(nil),     // 5: fleet.v1.ProxyRequest
-	(*ProxyChunk)(nil),       // 6: fleet.v1.ProxyChunk
-	(*ResponseHead)(nil),     // 7: fleet.v1.ResponseHead
-	(*ResponseTrail)(nil),    // 8: fleet.v1.ResponseTrail
-	nil,                      // 9: fleet.v1.ClusterFacts.LabelsEntry
-	nil,                      // 10: fleet.v1.PrometheusFacts.ExternalLabelsEntry
+	(*DescribeRequest)(nil),    // 0: fleet.v1.DescribeRequest
+	(*DescribeResponse)(nil),   // 1: fleet.v1.DescribeResponse
+	(*ClusterFacts)(nil),       // 2: fleet.v1.ClusterFacts
+	(*KubernetesFacts)(nil),    // 3: fleet.v1.KubernetesFacts
+	(*PrometheusFacts)(nil),    // 4: fleet.v1.PrometheusFacts
+	(*ProxyRequest)(nil),       // 5: fleet.v1.ProxyRequest
+	(*ProxyChunk)(nil),         // 6: fleet.v1.ProxyChunk
+	(*ResponseHead)(nil),       // 7: fleet.v1.ResponseHead
+	(*ResponseTrail)(nil),      // 8: fleet.v1.ResponseTrail
+	(*RegisteredRequest)(nil),  // 9: fleet.v1.RegisteredRequest
+	(*RegisteredResponse)(nil), // 10: fleet.v1.RegisteredResponse
+	nil,                        // 11: fleet.v1.ClusterFacts.LabelsEntry
+	nil,                        // 12: fleet.v1.PrometheusFacts.ExternalLabelsEntry
 }
 var file_fleet_v1_fleet_proto_depIdxs = []int32{
 	2,  // 0: fleet.v1.DescribeResponse.facts:type_name -> fleet.v1.ClusterFacts
-	9,  // 1: fleet.v1.ClusterFacts.labels:type_name -> fleet.v1.ClusterFacts.LabelsEntry
+	11, // 1: fleet.v1.ClusterFacts.labels:type_name -> fleet.v1.ClusterFacts.LabelsEntry
 	3,  // 2: fleet.v1.ClusterFacts.kubernetes:type_name -> fleet.v1.KubernetesFacts
 	4,  // 3: fleet.v1.ClusterFacts.prometheus:type_name -> fleet.v1.PrometheusFacts
-	10, // 4: fleet.v1.PrometheusFacts.external_labels:type_name -> fleet.v1.PrometheusFacts.ExternalLabelsEntry
+	12, // 4: fleet.v1.PrometheusFacts.external_labels:type_name -> fleet.v1.PrometheusFacts.ExternalLabelsEntry
 	7,  // 5: fleet.v1.ProxyChunk.head:type_name -> fleet.v1.ResponseHead
 	8,  // 6: fleet.v1.ProxyChunk.trail:type_name -> fleet.v1.ResponseTrail
 	0,  // 7: fleet.v1.SpokeService.Describe:input_type -> fleet.v1.DescribeRequest
 	5,  // 8: fleet.v1.SpokeService.Proxy:input_type -> fleet.v1.ProxyRequest
-	1,  // 9: fleet.v1.SpokeService.Describe:output_type -> fleet.v1.DescribeResponse
-	6,  // 10: fleet.v1.SpokeService.Proxy:output_type -> fleet.v1.ProxyChunk
-	9,  // [9:11] is the sub-list for method output_type
-	7,  // [7:9] is the sub-list for method input_type
+	9,  // 9: fleet.v1.SpokeService.Registered:input_type -> fleet.v1.RegisteredRequest
+	1,  // 10: fleet.v1.SpokeService.Describe:output_type -> fleet.v1.DescribeResponse
+	6,  // 11: fleet.v1.SpokeService.Proxy:output_type -> fleet.v1.ProxyChunk
+	10, // 12: fleet.v1.SpokeService.Registered:output_type -> fleet.v1.RegisteredResponse
+	10, // [10:13] is the sub-list for method output_type
+	7,  // [7:10] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
 	7,  // [7:7] is the sub-list for extension extendee
 	0,  // [0:7] is the sub-list for field type_name
@@ -1015,7 +1096,7 @@ func file_fleet_v1_fleet_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fleet_v1_fleet_proto_rawDesc), len(file_fleet_v1_fleet_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -68,9 +68,17 @@
 // Both remove the slot from its cluster's pool before closing anything, under
 // the same write lock [Registry.OnSession] and the release function take, so
 // no further query is routed to a revoked spoke even if the transport is slow
-// to hang up. A session that was displaced or released while the predicate ran
-// is left alone: the slot identity is re-checked under the lock, so a
-// revocation sweep can never close the session that replaced its target.
+// to hang up. The registry checks the slot identity again under the lock so
+// that revocation cannot close a replacement admitted on a different serial.
+// [Registry.RetireSupersededBy] handles routine certificate retirement by
+// removing the old route and preserving outstanding [Registry.AcquireSession]
+// leases. An operator revocation can still terminate a draining session.
+//
+// On certificate handoff, [Registry.AcquireSession] pins an existing query
+// until the proxy has read and closed the response body. The candidate owns
+// all new queries as soon as its admission succeeds. [Registry.RetireSupersededBy]
+// applies the same drain to sibling sessions still serving the old serial.
+// Operator revocation and registry shutdown also close draining sessions.
 //
 // # Facts polling
 //

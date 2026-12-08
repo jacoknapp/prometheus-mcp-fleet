@@ -17,9 +17,9 @@ const (
 	// DefaultTrustDomain is the trust domain used when Options.TrustDomain is
 	// empty. It matches the PMF_TRUST_DOMAIN default.
 	DefaultTrustDomain = "fleet.local"
-	// DefaultSpokeCertTTL is 14 days. Spoke certificates are deliberately
+	// DefaultSpokeCertTTL is seven days. Spoke certificates are deliberately
 	// short-lived: renewal is cheap and a stolen key stops being useful fast.
-	DefaultSpokeCertTTL = 14 * 24 * time.Hour
+	DefaultSpokeCertTTL = 7 * 24 * time.Hour
 	// DefaultCATTL is 10 years. Rotating the root is a fleet-wide
 	// re-enrollment, so it is set long enough that it is a planned event and
 	// not an incident.

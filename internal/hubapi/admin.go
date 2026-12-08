@@ -461,63 +461,51 @@ func (s *server) handleRevokeCert(w http.ResponseWriter, r *http.Request) {
 	if notAfter.IsZero() {
 		notAfter = now.Add(s.spokeCertTTL)
 	}
-	// A notAfter already in the past is refused rather than recorded. The
-	// tunnel's revocation cache drops entries past their notAfter as moot --
-	// an expired certificate cannot complete a handshake anyway -- so an
-	// operator who mistyped the year, or copied the expiry of the wrong
-	// certificate, would get a 204 and a revocation that blocks nothing
-	// while the certificate it was meant for connects on. Omitting the field
-	// records the longest lifetime this hub can have issued, which is always
-	// safe.
+	// A mistaken expiry can shorten revocation retention, so refuse an
+	// already-past value. Omitting it uses the hub's configured leaf TTL.
 	if notAfter.Before(now) {
 		s.fail(w, r, CodeInvalidRequest,
 			"notAfter is in the past; omit it to cover the longest possible certificate lifetime")
 		return
 	}
-	if err := s.store.RevokeCert(r.Context(), RevokedCert{
+	revocation := RevokedCert{
 		Serial:    serial,
 		RevokedAt: now,
 		NotAfter:  notAfter,
 		Reason:    req.Reason,
-	}); err != nil {
+	}
+	if err := s.store.RevokeCert(r.Context(), revocation); err != nil {
 		s.failInternal(w, r, "revoke certificate", err)
 		return
 	}
 	s.security(r, EventCertRevoked, slog.String("serial", serial), slog.String("reason", req.Reason))
-	// After the store, never before: the list is the durable record, and a
-	// session closed against a revocation that was not persisted would come
-	// straight back on the spoke's next reconnect.
-	s.closeRevokedSessions(r, serial)
+	s.applyRevocation(r, revocation)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// closeRevokedSessions tears down any live tunnel the just-revoked certificate
-// admitted on this replica, and records it.
-//
-// This is the half of revocation that the revocation list cannot do on its
-// own. The list is consulted at the tunnel handshake, so without this a
-// revoked spoke keeps serving the connection it already holds until its
-// certificate expires -- which during a compromise is the whole of the window
-// that matters.
-//
-// Only this replica's sessions are reachable from here: a session is pinned to
-// the hub that accepted it and there is deliberately no hub-to-hub forwarding.
-// The other replicas close theirs from [RevocationEnforcer], off the same
-// revocation list.
-func (s *server) closeRevokedSessions(r *http.Request, serial string) {
+// applyRevocation publishes the durable revocation before retiring existing
+// sessions, so an in-progress or subsequent handshake cannot add another.
+func (s *server) applyRevocation(r *http.Request, revocation RevokedCert) {
+	if s.onCertRevoked != nil {
+		revocation = s.onCertRevoked(revocation)
+	}
 	if s.sessions == nil {
 		return
 	}
-	closed := s.sessions.CloseRevoked(serial)
-	if len(closed) == 0 {
-		// Nothing was connected here. That is the common case -- the spoke may
-		// be on another replica or already gone -- and it is not an event.
+	serial := revocation.Serial
+	var affected []string
+	if revocation.Superseded {
+		affected = s.sessions.RetireSupersededBy(func(candidate string) bool { return candidate == serial })
+	} else {
+		affected = s.sessions.CloseRevoked(serial)
+	}
+	if len(affected) == 0 {
 		return
 	}
-	s.security(r, EventSessionRevoked,
+	s.security(r, sessionEvent(revocation.Superseded),
 		slog.String("serial", serial),
-		slog.Int("sessions", len(closed)),
-		slog.String("clusters", strings.Join(uniqueSorted(closed), ",")))
+		slog.Int("sessions", len(affected)),
+		slog.String("clusters", strings.Join(uniqueSorted(affected), ",")))
 }
 
 // handleListRevokedCerts lists the revocation entries.

@@ -143,11 +143,14 @@ func TestClientHandshake(t *testing.T) {
 		wantID  string
 	}{
 		{
-			name: "accepted",
-			hub: func(t *testing.T, conn net.Conn, _ *clientAuth) {
+			name: "older hub accepts without supporting the registration callback",
+			hub: func(t *testing.T, conn net.Conn, auth *clientAuth) {
 				nonce := make([]byte, nonceLen)
 				write(t, conn, serverHello{Nonce: nonce, ProtocolVersion: ProtocolVersion, ServerID: "hub-7"})
-				read(t, conn, &clientAuth{})
+				read(t, conn, auth)
+				if !auth.RegistrationAck {
+					t.Error("spoke omitted registration request")
+				}
 				write(t, conn, serverAccept{Accepted: true, ClusterID: "prod"})
 			},
 			wantID: "hub-7",
@@ -218,7 +221,7 @@ func TestClientHandshake(t *testing.T) {
 			if err != nil {
 				t.Fatalf("signerFor: %v", err)
 			}
-			id, err := clientHandshake(client, ClientConfig{ClusterID: "prod", Certificate: cert}, signer)
+			id, err := clientHandshake(client, ClientConfig{ClusterID: "prod", Certificate: cert, OnRegistered: func(HubInfo) {}}, signer)
 			_ = client.Close()
 			<-done
 
@@ -230,6 +233,9 @@ func TestClientHandshake(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("clientHandshake() error = %v", err)
+			}
+			if id.RegistrationAck {
+				t.Error("a legacy accept advertised registration notification")
 			}
 			if id.ServerID != tc.wantID {
 				t.Errorf("server id = %q, want %q", id.ServerID, tc.wantID)

@@ -35,7 +35,7 @@ func TestCoverageJoin(t *testing.T) {
 		{
 			name: "a second join of the same replica while coverage is incomplete steps aside",
 			setup: func(c *coverage) {
-				c.join("hub-0", 3)
+				c.join("hub-0", 3, "")
 			},
 			serverID:      "hub-0",
 			replicas:      3,
@@ -46,7 +46,7 @@ func TestCoverageJoin(t *testing.T) {
 		{
 			name: "a second join once coverage is complete is the probe, and steps aside",
 			setup: func(c *coverage) {
-				c.join("hub-0", 1)
+				c.join("hub-0", 1, "")
 			},
 			serverID:      "hub-0",
 			replicas:      1,
@@ -57,7 +57,7 @@ func TestCoverageJoin(t *testing.T) {
 		{
 			name: "a replica of zero leaves want unset",
 			setup: func(c *coverage) {
-				c.join("hub-0", 3)
+				c.join("hub-0", 3, "")
 			},
 			serverID:      "hub-1",
 			replicas:      0,
@@ -74,7 +74,7 @@ func TestCoverageJoin(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(c)
 			}
-			got := c.join(tc.serverID, tc.replicas)
+			got := c.join(tc.serverID, tc.replicas, "")
 			if got != tc.wantDuplicate {
 				t.Errorf("join(%q, %d) duplicate = %v, want %v", tc.serverID, tc.replicas, got, tc.wantDuplicate)
 			}
@@ -94,19 +94,19 @@ func TestCoverageJoinCompleteDuplicateIsTheProbe(t *testing.T) {
 	t.Parallel()
 
 	c := newCoverage(true)
-	if dup := c.join("hub-0", 2); dup {
+	if dup := c.join("hub-0", 2, ""); dup {
 		t.Fatal("first join of hub-0 reported a duplicate")
 	}
-	if dup := c.join("hub-1", 2); dup {
+	if dup := c.join("hub-1", 2, ""); dup {
 		t.Fatal("first join of hub-1 (which completes coverage) reported a duplicate")
 	}
 	if covered, want := c.state(); covered != 2 || want != 2 {
 		t.Fatalf("state() = (%d, %d), want (2, 2)", covered, want)
 	}
-	if dup := c.join("hub-0", 2); !dup {
+	if dup := c.join("hub-0", 2, ""); !dup {
 		t.Error("the probe's redundant join was kept; it must step aside to come around again")
 	}
-	c.leave("hub-0")
+	c.leave("hub-0", "", false)
 	if covered, want := c.state(); covered != 2 || want != 2 {
 		t.Fatalf("state() after the probe left = (%d, %d), want (2, 2): the probe must not dent coverage", covered, want)
 	}
@@ -120,18 +120,18 @@ func TestCoverageLeave(t *testing.T) {
 	t.Run("decrements a doubled count without removing the replica", func(t *testing.T) {
 		t.Parallel()
 		c := newCoverage(true)
-		c.join("hub-0", 2)
-		c.join("hub-0", 2) // two tunnels to the same replica, briefly.
+		c.join("hub-0", 2, "")
+		c.join("hub-0", 2, "") // two tunnels to the same replica, briefly.
 		if covered, _ := c.state(); covered != 1 {
 			t.Fatalf("state() covered = %d, want 1 with two live tunnels to one replica", covered)
 		}
 
-		c.leave("hub-0")
+		c.leave("hub-0", "", false)
 		if covered, _ := c.state(); covered != 1 {
 			t.Fatalf("state() covered = %d after leaving one of two, want the replica still covered", covered)
 		}
 
-		c.leave("hub-0")
+		c.leave("hub-0", "", false)
 		if covered, _ := c.state(); covered != 0 {
 			t.Fatalf("state() covered = %d after leaving the last tunnel, want 0", covered)
 		}
@@ -140,7 +140,7 @@ func TestCoverageLeave(t *testing.T) {
 	t.Run("leave of an unknown id is safe", func(t *testing.T) {
 		t.Parallel()
 		c := newCoverage(true)
-		c.leave("never-joined")
+		c.leave("never-joined", "", false)
 		if covered, want := c.state(); covered != 0 || want != 0 {
 			t.Errorf("state() = (%d, %d), want (0, 0)", covered, want)
 		}
@@ -154,11 +154,11 @@ func TestCoverageWantOnlyUpdatesWhenReplicasIsPositive(t *testing.T) {
 	t.Parallel()
 
 	c := newCoverage(true)
-	c.join("hub-0", 3)
+	c.join("hub-0", 3, "")
 	if _, want := c.state(); want != 3 {
 		t.Fatalf("want = %d after replicas=3, want 3", want)
 	}
-	c.join("hub-1", 0)
+	c.join("hub-1", 0, "")
 	if _, want := c.state(); want != 3 {
 		t.Fatalf("want = %d after a replicas=0 join, want the previous 3 kept", want)
 	}
@@ -172,12 +172,12 @@ func TestCoverageWantOnlyUpdatesWhenReplicasIsPositive(t *testing.T) {
 func TestCoverageClampsAdvertisedReplicas(t *testing.T) {
 	t.Parallel()
 	c := newCoverage(true)
-	c.join("hub-0", 2_000_000_000)
+	c.join("hub-0", 2_000_000_000, "")
 	if got := c.dialers(); got != maxAdvertisedReplicas+1 {
 		t.Fatalf("dialers() = %d after a hostile replica count, want the clamp %d plus the probe", got, maxAdvertisedReplicas+1)
 	}
 	// The clamp is a ceiling, not a floor: a sane count passes through.
-	c.join("hub-1", 3)
+	c.join("hub-1", 3, "")
 	if got := c.dialers(); got != 4 {
 		t.Fatalf("dialers() = %d, want 3 replicas plus the probe", got)
 	}
@@ -204,7 +204,7 @@ func TestCoverageDialers(t *testing.T) {
 			t.Parallel()
 			c := newCoverage(true)
 			if tc.replicas > 0 {
-				c.join("hub-0", tc.replicas)
+				c.join("hub-0", tc.replicas, "")
 			}
 			if got := c.dialers(); got != tc.want {
 				t.Errorf("dialers() = %d, want %d", got, tc.want)
@@ -230,10 +230,10 @@ func TestCoverageConcurrentJoinLeaveState(t *testing.T) {
 			defer wg.Done()
 			id := "hub-" + string(rune('a'+g%5))
 			for range iterations {
-				c.join(id, 5)
+				c.join(id, 5, "")
 				_, _ = c.state()
 				_ = c.dialers()
-				c.leave(id)
+				c.leave(id, "", false)
 			}
 		}(g)
 	}
@@ -254,7 +254,7 @@ func TestCoverageExplicitEndpointsMode(t *testing.T) {
 		t.Fatalf("dialers() = %d before any hello, want 1", got)
 	}
 	// The hub advertises three replicas; a pinned endpoint must not care.
-	if dup := c.join("hub-0", 3); dup {
+	if dup := c.join("hub-0", 3, ""); dup {
 		t.Fatal("the first join reported a duplicate")
 	}
 	if covered, want := c.state(); covered != 1 || want != 1 {

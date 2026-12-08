@@ -18,18 +18,14 @@
 #   * "the manifests are valid for k8s 1.28 / 1.31 / 1.34" -> the kubeconform
 #     job below, which checks every chart x ci/ values combination against all
 #     three API versions.
-#   * "it actually comes up and works in a cluster" -> .github/workflows/e2e.yml,
-#     which builds both images, side-loads them into kind, installs both charts
-#     with purpose-built values in .github/e2e/, mints real credentials and
-#     makes a real MCP tool call through the hub.
+#   * "it actually comes up and works in a cluster" -> make e2e, which
+#     installs both charts into kind and exercises a real MCP tool call.
 name: chart
 
 on:
+  # chart-required is intended for branch protection. Filtering the workflow
+  # would leave that check pending on pull requests without chart changes.
   pull_request:
-    paths:
-      - "charts/**"
-      - ".github/workflows/chart.yml"
-      - ".github/ct.yaml"
   push:
     branches: [main]
 
@@ -153,6 +149,9 @@ jobs:
           unittest-version: ${{ env.HELM_UNITTEST_VERSION }}
           github-token: ${{ github.token }}
           charts: charts/prometheus-mcp-hub charts/prometheus-mcp-spoke
+
+      - name: Test template guards without schema validation
+        run: make helm-unittest-guards
 
   kubeconform:
     name: kubeconform k8s ${{ matrix.k8s }}

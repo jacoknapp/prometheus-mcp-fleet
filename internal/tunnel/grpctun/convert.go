@@ -67,8 +67,7 @@ func requestFromProto(in *fleetv1.ProxyRequest) (*tunnel.Request, error) {
 }
 
 // factsToProto renders a Describe reply for the wire. generation overrides
-// whatever the handler reported: the spoke's process start time is owned by the
-// dialer, not by the facts collector.
+// the handler's value because the dialer pairs a generation with a credential.
 func factsToProto(f tunnel.Facts, generation int64) *fleetv1.DescribeResponse {
 	out := &fleetv1.DescribeResponse{
 		Fingerprint: f.Fingerprint,

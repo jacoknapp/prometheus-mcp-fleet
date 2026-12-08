@@ -212,7 +212,7 @@ kubectl -n prometheus-mcp logs deploy/pmf-spoke --tail=50
 |---|---|---|
 | `dial tcp: i/o timeout` | Egress to the hub is blocked | Check the NetworkPolicy and the cluster's egress firewall |
 | `x509: certificate signed by unknown authority` | The spoke does not trust the certificate the hub's **Ingress** presents | Public issuer: leave `hub.caBundle` empty (system roots). Private issuer: supply that issuer's CA as `hub.caBundle` / `hub.existingCASecret`. Never the hub's `/pki/bundle`, which signs spoke identities and cannot verify the Ingress |
-| `x509: certificate has expired` | The spoke's own certificate lapsed | Nothing, usually: `/renew` accepts an expired certificate within `--renew-grace` (default 30 days), and the spoke's own renewal loop keeps retrying it automatically. Past that grace period `/renew` refuses it and the cluster needs a fresh enrollment token |
+| `x509: certificate has expired` | The spoke's own certificate lapsed | Nothing, usually: `/renew` accepts an expired certificate within `--renew-grace` (default 24 hours), and the spoke's own renewal loop keeps retrying it automatically. Past that grace period `/renew` refuses it and the cluster needs a fresh enrollment token |
 | `auth-rejected` | The hub refused the handshake — usually a revoked certificate | Check the hub's audit log for the serial |
 | `upgrade-rejected` / `404` | The Ingress is not routing `/tunnel` | Fix the Ingress path |
 | `no such host` | DNS in that cluster cannot resolve the hub | Check the cluster's DNS and the NetworkPolicy's DNS egress rule |
@@ -376,14 +376,14 @@ is no "resume" to run.
 threshold, against a 14-day certificate lifetime) and renewal is not
 succeeding.
 
-Spokes renew at half their lifetime, so reaching this alert means renewal has
+Spokes renew daily, so reaching this alert means renewal has
 been failing for days. Look at the spoke's logs for the renewal error — the most
 common causes are the hub's enrollment listener being unreachable from that
 cluster, or the spoke's certificate having been revoked.
 
 If it does expire, nothing needs to happen by hand yet: `/renew` accepts a
 certificate that has already expired, as long as it is within
-`--renew-grace` (default 30 days), and the spoke's own renewal loop keeps
+`--renew-grace` (default 24 hours), and the spoke's own renewal loop keeps
 retrying on its normal schedule. That is exactly the case this alert should
 usually resolve on its own once the underlying renewal problem — enrollment
 listener unreachable, certificate revoked — is fixed. Only once the outage
@@ -446,20 +446,17 @@ Ships in the chart (`rules.stateSecretLarge`, threshold
 A Kubernetes Secret caps at 1 MiB, and the hub refuses writes past 700 KiB
 rather than discovering the limit during an enrollment.
 
-At roughly a kilobyte per credential this means several hundred records, which
-is far past any plausible fleet — so it almost always means accumulated cruft.
+Daily certificate retirement accounts for about 160 KiB per 100 active spokes
+with the default validity and grace. Credentials, enrollment records and admin
+revocations use the rest of the document. Check the state budget during fleet
+growth as well as when investigating old records.
 
-**The hub prunes itself, so reaching this alert means something is unusual.**
 Every replica sweeps the state document on `--state-prune-interval` (6h by
-default, jittered ±20% so replicas started together do not stay in lockstep),
-dropping expired credentials and revocations for certificates that have
-expired anyway, each kept `--renew-grace` + `--state-retention` (30d + 30d)
-past its expiry — the grace because `/renew` still honours an expired
-certificate for that long, the retention as a forensics window. A cluster's
-newest enrollment record is never dropped, however old: it carries the
-operator's labels for that cluster. Running one pruner per replica is deliberate and needs no
-leader: the sweep is a compare-and-swap like every other write, so one
-replica wins and the rest re-read, find the work done and write nothing. Check that it is actually running before you prune by hand:
+default with ±20% jitter). Routine retirement records are kept through
+`--renew-grace`. Admin revocations and expired credentials also get the
+`--state-retention` audit window. A cluster's newest enrollment record stays
+because it carries the operator's labels. The sweep uses compare-and-swap, so
+replicas can prune without leader election. Check that pruning is running:
 
 ```bash
 # Should climb. If it is absent, no prune has ever removed anything.
@@ -572,7 +569,7 @@ The **hub's** view of a spoke certificate nearing expiry
 which is the spoke's own view of its own certificate. The hub sees every
 cluster, so this is the one that catches a spoke too broken to alert for itself.
 
-A spoke renews at half its certificate's life, so this firing means renewal has
+A spoke renews daily, so this firing means renewal has
 been failing for days.
 
 ```bash
@@ -581,7 +578,7 @@ kubectl -n <ns> logs deploy/<hub> | grep -E 'renewal|cert.renewed'
 
 Renewal needs no enrollment token, so a spoke that can reach the hub fixes
 itself. If the certificate has already expired, it still can: `/renew` accepts
-an expired certificate for `--renew-grace` (30 days by default) given proof the
+an expired certificate for `--renew-grace` (24 hours by default) given proof the
 spoke holds the private key. Past that window the spoke must enrol again.
 
 ## PrometheusMCPSpokeDown

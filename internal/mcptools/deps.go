@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
@@ -35,6 +36,9 @@ type Clusters interface {
 	// Visible returns the clusters the principal is authorized to reach,
 	// ordered by ID.
 	Visible(p *fleet.Principal) []fleet.Cluster
+	// VisibleIfConnected takes the same scoped snapshot, requiring a live
+	// session for each expected cluster ID before returning it.
+	VisibleIfConnected(p *fleet.Principal, expected []string) ([]fleet.Cluster, bool)
 	// Cluster returns one cluster's entry. The second result is false for a
 	// cluster the hub has never seen or has forgotten.
 	Cluster(id string) (fleet.Cluster, bool)
@@ -103,6 +107,8 @@ type Options struct {
 	Prometheus Prometheus
 	// Clusters resolves and lists the fleet. Required.
 	Clusters Clusters
+	// ExpectedClusters gates inventory-based fan-out on live local sessions.
+	ExpectedClusters []string
 	// Logger receives tool-level events. Nil discards them. It never logs a
 	// PromQL expression, a label value or a response body.
 	Logger *slog.Logger
@@ -137,6 +143,7 @@ type Tools struct {
 	tokenCeiling      int
 	maxLookback       time.Duration
 	fanoutConcurrency int
+	expectedClusters  []string
 }
 
 // New returns a Tools configured by opts.
@@ -150,6 +157,7 @@ func New(opts Options) (*Tools, error) {
 	t := &Tools{
 		prom:              opts.Prometheus,
 		clusters:          opts.Clusters,
+		expectedClusters:  slices.Clone(opts.ExpectedClusters),
 		log:               opts.Logger,
 		metrics:           opts.Metrics,
 		now:               opts.Clock,

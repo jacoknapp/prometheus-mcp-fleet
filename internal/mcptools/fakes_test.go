@@ -230,6 +230,17 @@ func (f *fakeClusters) Visible(p *fleet.Principal) []fleet.Cluster {
 	return out
 }
 
+// VisibleIfConnected implements [Clusters].
+func (f *fakeClusters) VisibleIfConnected(p *fleet.Principal, expected []string) ([]fleet.Cluster, bool) {
+	for _, id := range expected {
+		c, ok := f.Cluster(id)
+		if !ok || c.State == fleet.StateDisconnected {
+			return nil, false
+		}
+	}
+	return f.Visible(p), true
+}
+
 // Cluster implements [Clusters].
 func (f *fakeClusters) Cluster(id string) (fleet.Cluster, bool) {
 	for _, c := range f.entries {

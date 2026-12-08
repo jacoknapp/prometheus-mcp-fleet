@@ -6,6 +6,7 @@ package mcptools
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,7 +34,7 @@ func TestFanoutInstantComplete(t *testing.T) {
 	if terr != nil {
 		t.Fatalf("fanoutQuery: %v", terr)
 	}
-	if !out.Coverage.Complete || out.Coverage.OK != 2 || out.Coverage.Requested != 2 {
+	if out.Coverage.Basis != "explicitClusters" || !out.Coverage.Complete || out.Coverage.OK != 2 || out.Coverage.Requested != 2 {
 		t.Fatalf("coverage = %+v", out.Coverage)
 	}
 	if !strings.HasPrefix(out.Preamble, "Complete result") {
@@ -50,6 +51,24 @@ func TestFanoutInstantComplete(t *testing.T) {
 	}
 	if diff := cmp.Diff(connectedClusters, out.PerCluster.OK); diff != "" {
 		t.Errorf("perCluster.ok (-want +got):\n%s", diff)
+	}
+}
+
+func TestFanoutRequiresInventoryOnlyForImplicitTargets(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, func(opts *Options) { opts.ExpectedClusters = []string{"unregistered"} })
+	for _, selector := range []map[string]string{nil, {"env": "prod"}} {
+		out, terr := h.tools.fanoutQuery(ctx(t), h.p, FanoutQueryIn{Query: "up", LabelSelector: selector})
+		if out != nil || terr == nil || terr.Code != CodeInventoryNotReady || terr.Retryable == nil || !*terr.Retryable {
+			t.Fatalf("fanout with selector %v: result=%v error=%+v", selector, out, terr)
+		}
+		if strings.Contains(terr.Message+terr.Hint, "unregistered") || len(h.prom.calls) != 0 {
+			t.Fatal("incomplete fanout revealed an expected ID or contacted an upstream")
+		}
+	}
+	out, terr := h.tools.fanoutQuery(ctx(t), h.p, FanoutQueryIn{Query: "up", Clusters: connectedClusters})
+	if terr != nil || !out.Coverage.Complete || out.Coverage.OK != len(connectedClusters) {
+		t.Fatalf("explicit fanout: result=%v error=%v", out, terr)
 	}
 }
 
@@ -512,12 +531,43 @@ func TestFanoutRangeStepCannotReachPastLookback(t *testing.T) {
 func TestAlignUp(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ in, want int64 }{
-		{0, 0}, {1, 30}, {29, 30}, {30, 30}, {31, 60},
+		{-31, -30}, {-30, -30}, {-1, 0}, {0, 0}, {1, 30}, {29, 30}, {30, 30}, {31, 60},
 	} {
 		got := alignUp(time.Unix(tc.in, 0), 30*time.Second).Unix()
 		if got != tc.want {
 			t.Errorf("alignUp(%d, 30s) = %d, want %d", tc.in, got, tc.want)
 		}
+	}
+	for _, tc := range []struct {
+		in, step, want time.Duration
+	}{
+		{30*time.Second + time.Millisecond, 30 * time.Second, 60 * time.Second},
+		{1250 * time.Millisecond, 250 * time.Millisecond, 1250 * time.Millisecond},
+		{1251 * time.Millisecond, 250 * time.Millisecond, 1500 * time.Millisecond},
+		{time.Second, 1700 * time.Millisecond, 1700 * time.Millisecond},
+	} {
+		in := time.Unix(0, int64(tc.in))
+		want := time.Unix(0, int64(tc.want))
+		if got := alignUp(in, tc.step); !got.Equal(want) {
+			t.Errorf("alignUp(%s, %s) = %s, want %s", in, tc.step, got, want)
+		}
+	}
+}
+
+func TestFanoutRangeStartPreservesFractionalBoundary(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	_, terr := h.tools.fanoutQuery(ctx(t), h.p, FanoutQueryIn{
+		Query: "up", Clusters: connectedClusters, Mode: FanoutRange,
+		Start: "2026-08-29T11:50:00.500Z", End: "2026-08-29T12:00:00Z",
+	})
+	if terr != nil {
+		t.Fatalf("fanoutQuery: %v", terr)
+	}
+	sent := url.Values(h.prom.lastForm(promapi.EndpointQueryRange)).Get("start")
+	want := time.Date(2026, 8, 29, 11, 50, 30, 0, time.UTC)
+	if sent != formatUpstreamTime(want) {
+		t.Errorf("start sent upstream = %q, want %s", sent, want)
 	}
 }
 
@@ -736,7 +786,8 @@ func TestFanoutMaxClustersExactCountIsNotTruncated(t *testing.T) {
 	if terr != nil {
 		t.Fatalf("fanoutQuery: %v", terr)
 	}
-	if out.Coverage.Requested != 2 || out.Coverage.OK != 2 {
+	if out.Coverage.Basis != "localRegistry" || !strings.Contains(out.Preamble, "Other replicas") ||
+		out.Coverage.Requested != 2 || out.Coverage.OK != 2 {
 		t.Fatalf("coverage = %+v, want both prod clusters queried with none dropped", out.Coverage)
 	}
 	if len(out.PerCluster.Failed) != 0 {
@@ -913,6 +964,25 @@ func TestFanoutQueryOneMalformedBody(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestFanoutRangeReportsUnexpectedResultTypeAsPartial(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.prom.set("eu-west-prod-1/"+string(promapi.EndpointQueryRange), fakeResponse{body: fixture(t, "query.json")})
+
+	out, terr := h.tools.fanoutQuery(ctx(t), h.p, FanoutQueryIn{
+		Query: "up", Clusters: connectedClusters, Mode: FanoutRange,
+	})
+	if terr != nil {
+		t.Fatalf("fanoutQuery: %v", terr)
+	}
+	if out.Coverage.Complete || out.Coverage.OK != 1 || out.Coverage.Failed != 1 {
+		t.Fatalf("coverage = %+v, want a partial result from the other cluster", out.Coverage)
+	}
+	if len(out.PerCluster.Failed) != 1 || out.PerCluster.Failed[0].Code != CodeMalformedUpstream {
+		t.Errorf("failures = %+v, want one MALFORMED_UPSTREAM", out.PerCluster.Failed)
+	}
 }
 
 // TestFanoutInstantTokenCeiling proves the hub's token ceiling truncates a
@@ -1100,7 +1170,7 @@ func TestAccountCoverageZeroRequestedIsNotComplete(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	out := &FanoutQueryOut{}
-	h.tools.accountCoverage(out, nil, nil, nil)
+	h.tools.accountCoverage(out, coverageLocal, nil, nil, nil)
 	if out.Coverage.Complete {
 		t.Errorf("coverage = %+v, want Complete false with nothing requested", out.Coverage)
 	}

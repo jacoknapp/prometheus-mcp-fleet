@@ -182,15 +182,41 @@ Connections scale as spokes × replicas. At 100 spokes and 3 replicas that is
 300 tunnels fleet-wide, roughly 10 MiB per replica — negligible. Facts polling
 triples, to a few requests per second.
 
-The design stops being right somewhere around a couple of thousand spokes or ten
-replicas, at which point consistent-hash ownership with a peer proxy starts to
-earn its complexity. That is a future ADR, not a present one.
+The shared Secret can reach its write limit before the replica network does.
+Daily retirements use about 160 KiB per 100 active spokes at the default
+certificate settings. Include credentials and enrollments in that budget.
+See the [state size runbook](runbook.md#prometheusmcphubstatesecretlarge).
 
 ### Rolling upgrades
 
-With every spoke dialling every replica, a rolling update is transparent: the
-surviving replicas still hold live tunnels throughout. This is the main
-operational reason to go multi-replica, more so than availability.
+During a rolling update, surviving replicas can serve requests through their
+existing tunnels. A replacement pod receives traffic as soon as its listeners and
+state store are ready so that spokes can connect through the shared Service.
+By default, a selector or untargeted `fanout_query` uses the inventory on the
+replica that receives the request. Its coverage can be complete for that local
+inventory while other clusters are still connecting.
+
+For queries that require a known fleet, configure its cluster IDs on the hub:
+
+```yaml
+config:
+  expectedClusters:
+    - cluster-a
+    - cluster-b
+```
+
+With this setting, a selector or untargeted `fanout_query` returns the retryable
+tool error `INVENTORY_NOT_READY` whenever any listed cluster lacks a live tunnel
+on this replica. Retrying can reach another replica. Explicit `clusters` lists,
+single-cluster queries and discovery remain available. A connected spoke with
+an unavailable Prometheus still counts as registered and its upstream query can
+report a failure. Check `coverage` on every result.
+
+Keep the list current as clusters join or retire. An omitted cluster can still
+match a selector once connected. A retired ID left in the list blocks these
+queries even for credentials scoped to other clusters. This setting neither
+routes a request to a warmed replica nor guarantees that a tunnel will stay
+connected after target selection.
 
 ## Spoke-side availability
 
@@ -221,8 +247,11 @@ supports more than one pod:
   certificate immediately rather than at the first renewal.
 - **At renewal** they all reach the threshold within a jitter window of each
   other. Before renewing, a pod re-reads the Secret; if a sibling has already
-  renewed, it adopts that certificate and reconnects instead of minting a
-  competing one. A pod that loses the write race does the same.
+  renewed, it adopts that certificate. A pod that loses the write race does
+  the same. Each pod opens a replacement tunnel before its predecessor leaves
+  routing. Already assigned queries drain on the old tunnel. A spoke confirms
+  retirement after the replacement is routable on all expected hub replicas.
+  Upgrade all hub replicas before the spokes for this handoff behavior.
 
 `memory` and `file` are refused above one replica because they give every pod
 its own identity: enrollments multiply by pod count and the pool renews several
@@ -248,7 +277,7 @@ and reconnect, rather than one of them silently failing to enrol.
 | You want | Do this |
 |---|---|
 | Simplicity, and can tolerate seconds of agent downtime on upgrade | `replicaCount: 1` on the hub. A deliberate downgrade from the default |
-| Transparent rolling hub upgrades, no single point of failure for agent access | `replicaCount: 3` on the hub with `peerDiscovery.enabled`, behind one hostname, affinity off |
+| Keep surviving hub replicas available during upgrades | `replicaCount: 3` on the hub with `peerDiscovery.enabled`, behind one hostname, affinity off |
 | A monitored cluster that must not lose agent visibility when one pod restarts | `replicaCount: 2+` on that spoke with `identity.backend: secret` (the default; the chart refuses `memory` above one replica, because replicas must share one identity) |
 | Multi-replica behind a load balancer whose affinity you cannot disable | Per-replica hostnames in `hub.endpoints`, as above |
 

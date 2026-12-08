@@ -138,8 +138,26 @@ func TestResourceFiringAlertsComplete(t *testing.T) {
 	if err := json.Unmarshal([]byte(got.Text), &out); err != nil {
 		t.Fatalf("resource body: %v", err)
 	}
-	if !out.Coverage.Complete || !strings.HasPrefix(out.Preamble, "Complete result") {
+	if out.Coverage.Basis != "localRegistry" || !strings.Contains(out.Preamble, "Other replicas") ||
+		!out.Coverage.Complete || !strings.HasPrefix(out.Preamble, "Complete result") {
 		t.Errorf("coverage = %+v preamble = %q", out.Coverage, out.Preamble)
+	}
+}
+
+func TestResourceFiringAlertsEmptyRegistry(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.clusters.entries = nil
+	got, err := h.tools.readFiringAlerts(ctx(t), resourceRequest(ResourceFiringAlerts, h.p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out FleetAlertsOut
+	if err := json.Unmarshal([]byte(got.Text), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Coverage.Complete || out.Coverage.Basis != "localRegistry" || !strings.Contains(out.Preamble, "No clusters") {
+		t.Errorf("coverage = %+v, preamble = %q", out.Coverage, out.Preamble)
 	}
 }
 

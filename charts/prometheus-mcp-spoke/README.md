@@ -1,7 +1,7 @@
 
 # prometheus-mcp-spoke
 
-![Version: 0.10.6](https://img.shields.io/badge/Version-0.10.6-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.6](https://img.shields.io/badge/AppVersion-0.10.6-informational?style=flat-square)
+![Version: 0.10.7](https://img.shields.io/badge/Version-0.10.7-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 0.10.7](https://img.shields.io/badge/AppVersion-0.10.7-informational?style=flat-square)
 
 Tiny outbound-only agent that dials the prometheus-mcp-hub over an authenticated WebSocket and proxies this cluster's Prometheus HTTP API. One namespaced Role over one Secret, or no RBAC at all in memory identity mode.
 
@@ -338,7 +338,7 @@ Kubernetes: `>=1.28.0-0`
 | metrics.prometheusRule.enabled | bool | `false` | Render a Prometheus Operator `PrometheusRule`. Requires the `monitoring.coreos.com/v1` CRDs. |
 | metrics.prometheusRule.labels | object | `{}` | Extra labels. Must match your Prometheus' `ruleSelector`. |
 | metrics.prometheusRule.namespace | string | `""` | Namespace for the PrometheusRule. Empty means the release namespace. |
-| metrics.prometheusRule.rules.certExpiringSoon | bool | `true` | `PrometheusMCPSpokeCertExpiringSoon` — `promfleet_spoke_client_cert_expiry_seconds` below `thresholds.certExpirySeconds`. Renewal happens at half life, so this firing means renewal is failing. |
+| metrics.prometheusRule.rules.certExpiringSoon | bool | `true` | `PrometheusMCPSpokeCertExpiringSoon` — `promfleet_spoke_client_cert_expiry_seconds` below `thresholds.certExpirySeconds`. Spokes renew daily, so this firing means renewal is failing. |
 | metrics.prometheusRule.rules.factsRefreshFailing | bool | `true` | `PrometheusMCPSpokeFactsRefreshFailing` — `promfleet_spoke_facts_refresh_total{result="error"}` rising, so the hub's view of this cluster is going stale. |
 | metrics.prometheusRule.rules.partialCoverage | bool | `true` | `PrometheusMCPSpokePartialCoverage` — this spoke reaches only SOME hub replicas (`promfleet_spoke_tunnels_covered` < `promfleet_spoke_hub_replicas`). The cluster still looks connected while a share of tool calls fail as if it were down, so this is the hardest failure in the system to diagnose without an alert. Usually Ingress session affinity. |
 | metrics.prometheusRule.rules.promErrorRatioHigh | bool | `true` | `PrometheusMCPSpokePromErrorRatioHigh` — 5xx ratio from the local Prometheus above `thresholds.promErrorRatio`. |
@@ -348,7 +348,7 @@ Kubernetes: `>=1.28.0-0`
 | metrics.prometheusRule.rules.tunnelFlapping | bool | `true` | `PrometheusMCPSpokeTunnelFlapping` — `promfleet_spoke_tunnel_reconnects_total` rising faster than `thresholds.reconnectsPerHour`. |
 | metrics.prometheusRule.runbookUrlPrefix | string | `"https://github.com/jacoknapp/prometheus-mcp-fleet/blob/main/docs/operations/runbook.md#"` | Runbook URL prefix; the alert name is appended. |
 | metrics.prometheusRule.selector | string | `""` | Label matcher appended to every shipped expression. Empty means `job="<chart name>"`, which is what a default ServiceMonitor produces. |
-| metrics.prometheusRule.thresholds.certExpirySeconds | int | `259200` | Seconds of remaining client certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against the hub's 14 day default TTL, which is well after the half-life renewal should have happened. |
+| metrics.prometheusRule.thresholds.certExpirySeconds | int | `259200` | Seconds of remaining client certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against the hub's 7 day default TTL, well after the first scheduled renewal. |
 | metrics.prometheusRule.thresholds.promErrorRatio | float | `0.1` | 5xx ratio from the local Prometheus above which `PrometheusMCPSpokePromErrorRatioHigh` fires. |
 | metrics.prometheusRule.thresholds.reconnectsPerHour | int | `12` | Tunnel reconnects in one hour above which `PrometheusMCPSpokeTunnelFlapping` fires. |
 | metrics.serviceMonitor.annotations | object | `{}` | Annotations for the ServiceMonitor. |

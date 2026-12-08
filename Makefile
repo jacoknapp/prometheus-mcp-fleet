@@ -228,9 +228,12 @@ helm-template: ## Render both charts against every ci/ values file.
 		done; \
 	done
 
-.PHONY: helm-unittest
+.PHONY: helm-unittest helm-unittest-guards
 helm-unittest: ## Run helm-unittest suites.
 	helm unittest charts/prometheus-mcp-hub charts/prometheus-mcp-spoke
+	$(MAKE) helm-unittest-guards
+
+helm-unittest-guards:
 	# Guards that sit BEHIND values.schema.json: the schema rejects these inputs
 	# first, so the `fail` in _helpers.tpl is only reachable with
 	# --skip-schema-validation -- which is a real flag operators pass.

@@ -66,14 +66,9 @@ var ErrGraceExhausted = errors.New("ca: certificate expired beyond the renewal g
 // VerifyChainAllowingExpiry is VerifyChain, except that a leaf which has
 // expired within grace still verifies. It reports whether the leaf was expired.
 //
-// This exists for renewal, and only for renewal. A spoke renews at half its
-// certificate's life, so reaching expiry means the spoke was unreachable for
-// half a certificate lifetime -- a cluster switched off over a holiday, a long
-// outage, a GitOps rollout paused mid-flight. Without this the spoke is locked
-// out permanently: /renew refuses the expired certificate, and the enrollment
-// token that would let it start over was single-use and burned at first
-// install, months ago. Recovering meant a human minting a token per cluster,
-// which does not exist as a step in a declarative deployment.
+// This exists for renewal during recovery from a long outage. A spoke can
+// miss several daily rotations and still prove possession of its key when it
+// returns. The tunnel continues to require a valid, unexpired certificate.
 //
 // What this deliberately does NOT relax: the chain must still reach this
 // authority, the leaf must still be a client-auth certificate, the caller must

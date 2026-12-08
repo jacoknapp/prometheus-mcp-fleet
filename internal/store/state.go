@@ -160,7 +160,7 @@ func (s *State) EncodeWithin(max int) ([]byte, error) {
 	if max > 0 && len(b) > max {
 		return nil, fmt.Errorf(
 			"state document is %d bytes against a %d byte limit, holding %d keys and %d revoked certificates; "+
-				"delete expired or revoked keys and drop revocation entries whose notAfter has passed: %w",
+				"delete expired or revoked keys and prune revocation entries after notAfter plus grace and retention: %w",
 			len(b), max, len(s.Keys), len(s.RevokedCerts), ErrStateTooLarge)
 	}
 	return b, nil
@@ -447,9 +447,36 @@ func (s *State) RevokeCert(rc RevokedCert, now func() time.Time) (bool, error) {
 	if rc.RevokedAt.IsZero() {
 		rc.RevokedAt = now()
 	}
+	if previous, ok := s.RevokedCerts[rc.Serial]; ok && previous.Superseded && !rc.Superseded &&
+		!rc.NotAfter.IsZero() && (previous.NotAfter.IsZero() || previous.NotAfter.After(rc.NotAfter)) {
+		// An operator escalating routine retirement keeps at least the
+		// retention window established by the signed predecessor expiry.
+		rc.NotAfter = previous.NotAfter
+	}
 	s.RevokedCerts[rc.Serial] = rc
 	s.bump()
 	return true, nil
+}
+
+// ConfirmRenewal implements [Store.ConfirmRenewal].
+func (s *State) ConfirmRenewal(replacement string, previous RevokedCert, now func() time.Time) (bool, error) {
+	if replacement == "" || replacement == previous.Serial || previous.NotAfter.IsZero() {
+		return false, fmt.Errorf("invalid renewal confirmation: %w", ErrInvalid)
+	}
+	if _, revoked := s.RevokedCerts[replacement]; revoked {
+		return false, ErrRevoked
+	}
+	if existing, ok := s.RevokedCerts[previous.Serial]; ok {
+		// Preserve operator audit data. An operator may have estimated the
+		// expiry; the signed expiry can extend, but never shorten, protection.
+		if existing.NotAfter.IsZero() || !existing.NotAfter.Before(previous.NotAfter) {
+			return false, nil
+		}
+		existing.NotAfter = previous.NotAfter
+		return s.RevokeCert(existing, now)
+	}
+	previous.Superseded = true
+	return s.RevokeCert(previous, now)
 }
 
 // ListRevokedCerts returns every entry in ascending serial order. See
@@ -478,16 +505,16 @@ func (p PruneResult) Empty() bool { return p.Keys == 0 && p.RevokedCerts == 0 }
 // Prune drops records that can no longer affect any decision, so that a
 // long-lived fleet does not grow its state document into the write ceiling.
 //
-// retain is how long a record is kept PAST the moment it stopped mattering.
+// auditRetention is the additional forensic window beyond renewGrace.
 // It exists because the store cannot know the caller's clock-skew tolerance
 // (see [RevokedCert.NotAfter]) and because an operator investigating an
 // incident wants yesterday's records to still be there.
 //
 // What is dropped:
 //
-//   - a revocation entry whose certificate expired more than retain ago. The
-//     certificate is invalid on its own terms, so the entry protects nothing.
-//   - a credential whose expiry passed more than retain ago. It cannot
+//   - a revocation entry past expiry plus renewGrace plus auditRetention.
+//     Routine confirmed retirements need only the renewal grace.
+//   - a credential past expiry plus renewal grace and audit retention. It cannot
 //     authenticate, and its KID cannot be reissued: KIDs are random, and the
 //     mint path refuses a collision rather than overwriting.
 //
@@ -509,7 +536,7 @@ func (p PruneResult) Empty() bool { return p.Keys == 0 && p.RevokedCerts == 0 }
 //     it and the cluster falls back to the labels the spoke reports for
 //     itself, which is exactly the self-relabelling the record exists to
 //     prevent. Enrollment tokens expire in minutes, so without this rule the
-//     authority lasted retain past the install and then quietly vanished.
+//     authority lasted only through retention after the install and then quietly vanished.
 //     An older superseded record for the same cluster is prunable; a revoked
 //     one is too, since revocation already withdrew its labels.
 //
@@ -517,13 +544,17 @@ func (p PruneResult) Empty() bool { return p.Keys == 0 && p.RevokedCerts == 0 }
 // decision can depend on, so a replica still serving its larger cached view
 // behaves identically -- and bumping would make every replica re-read the
 // Secret for a change that cannot alter a single answer.
-func (s *State) Prune(now time.Time, retain time.Duration) (PruneResult, bool, error) {
-	if retain < 0 {
-		return PruneResult{}, false, fmt.Errorf("retain must not be negative: %w", ErrInvalid)
+func (s *State) Prune(now time.Time, auditRetention, renewGrace time.Duration) (PruneResult, bool, error) {
+	if auditRetention < 0 || renewGrace < 0 {
+		return PruneResult{}, false, fmt.Errorf("retention and renewal grace must not be negative: %w", ErrInvalid)
 	}
 	var res PruneResult
 	for serial, rc := range s.RevokedCerts {
-		if rc.NotAfter.IsZero() || !now.After(rc.NotAfter.Add(retain)) {
+		until := rc.NotAfter.Add(renewGrace)
+		if !rc.Superseded {
+			until = until.Add(auditRetention)
+		}
+		if rc.NotAfter.IsZero() || !now.After(until) {
 			continue
 		}
 		delete(s.RevokedCerts, serial)
@@ -532,7 +563,7 @@ func (s *State) Prune(now time.Time, retain time.Duration) (PruneResult, bool, e
 	authority := s.labelAuthorities()
 	for kid, rec := range s.Keys {
 		exp := rec.Key.ExpiresAt
-		if exp.IsZero() || !now.After(exp.Add(retain)) || authority[kid] {
+		if exp.IsZero() || !now.After(exp.Add(renewGrace).Add(auditRetention)) || authority[kid] {
 			continue
 		}
 		delete(s.Keys, kid)

@@ -1254,7 +1254,8 @@ func TestQueryRangePassthroughFormatUnderCeiling(t *testing.T) {
 	}
 }
 
-// TestQueryWrongResultType covers the two "you wanted the other tool" paths.
+// TestQueryWrongResultType covers unsupported compact output and an upstream
+// response that violates the range endpoint's contract.
 func TestQueryWrongResultType(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
@@ -1262,15 +1263,15 @@ func TestQueryWrongResultType(t *testing.T) {
 		body: fixture(t, "query_range.json"),
 	})
 	_, terr := h.tools.query(ctx(t), h.p, QueryIn{Cluster: okCluster, Query: "up[5m]"})
-	if terr == nil || !strings.Contains(terr.Hint, "query_range") {
-		t.Fatalf("terr = %v, want a pointer at query_range", terr)
+	if terr == nil || terr.Code != CodeInvalidArgument || !strings.Contains(terr.Hint, "last_over_time(up[5m])") {
+		t.Fatalf("terr = %v, want a range-vector conversion hint", terr)
 	}
 
 	h2 := newHarness(t)
 	h2.prom.set(string(promapi.EndpointQueryRange), fakeResponse{body: fixture(t, "query.json")})
 	_, terr = h2.tools.queryRange(ctx(t), h2.p, QueryRangeIn{Cluster: okCluster, Query: "up"})
-	if terr == nil || !strings.Contains(terr.Hint, "Call query") {
-		t.Fatalf("terr = %v, want a pointer at query", terr)
+	if terr == nil || terr.Code != CodeMalformedUpstream {
+		t.Fatalf("terr = %v, want MALFORMED_UPSTREAM", terr)
 	}
 }
 

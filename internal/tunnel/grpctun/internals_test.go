@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc"
@@ -460,10 +461,15 @@ func (s *blockingClientStream) release() {
 }
 
 type fakeSpokeClient struct {
+	registered   func(context.Context) error
 	describeResp *fleetv1.DescribeResponse
 	describeErr  error
 	proxyStream  grpc.ServerStreamingClient[fleetv1.ProxyChunk]
 	proxyErr     error
+}
+
+func (c *fakeSpokeClient) Registered(ctx context.Context, _ *fleetv1.RegisteredRequest, _ ...grpc.CallOption) (*fleetv1.RegisteredResponse, error) {
+	return &fleetv1.RegisteredResponse{}, c.registered(ctx)
 }
 
 func (c *fakeSpokeClient) Describe(context.Context, *fleetv1.DescribeRequest, ...grpc.CallOption) (*fleetv1.DescribeResponse, error) {
@@ -478,6 +484,73 @@ func bareSession(client fleetv1.SpokeServiceClient) *session {
 	return &session{
 		identity: tunnel.Identity{ClusterID: "prod"}, client: client,
 		log: discardLogger(), ctx: ctx, cancel: cancel, done: make(chan struct{}),
+	}
+}
+
+func TestRegistrationNotificationRetry(t *testing.T) {
+	t.Parallel()
+	t.Run("delivery recovers after repeated timeouts", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts []time.Time
+			l := &listener{hsTO: time.Second, log: discardLogger()}
+			s := bareSession(&fakeSpokeClient{registered: func(ctx context.Context) error {
+				attempts = append(attempts, time.Now())
+				if len(attempts) == 8 {
+					return nil
+				}
+				started := time.Now()
+				<-ctx.Done()
+				if elapsed := time.Since(started); elapsed != l.hsTO {
+					t.Errorf("RPC deadline elapsed after %v, want %v", elapsed, l.hsTO)
+				}
+				return ctx.Err()
+			}})
+			defer s.cancel()
+			l.notifyRegistered(t.Context(), s)
+			want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second}
+			if len(attempts) != len(want)+1 {
+				t.Fatalf("notification attempted %d times", len(attempts))
+			}
+			for i, delay := range want {
+				if got := attempts[i+1].Sub(attempts[i]) - l.hsTO; got != delay {
+					t.Errorf("retry %d delay = %v, want %v", i+1, got, delay)
+				}
+			}
+		})
+	})
+	for _, stopSession := range []bool{false, true} {
+		name := "listener canceled"
+		if stopSession {
+			name = "session closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var attempts int
+				s := bareSession(&fakeSpokeClient{registered: func(context.Context) error {
+					attempts++
+					return errFixture
+				}})
+				defer s.cancel()
+				l := &listener{hsTO: time.Second, log: discardLogger()}
+				stopped := make(chan struct{})
+				go func() {
+					l.notifyRegistered(ctx, s)
+					close(stopped)
+				}()
+				synctest.Wait()
+				if stopSession {
+					s.cancel()
+				} else {
+					cancel()
+				}
+				<-stopped
+				if attempts != 1 {
+					t.Fatalf("notification made %d attempts", attempts)
+				}
+			})
+		})
 	}
 }
 
@@ -1161,10 +1234,12 @@ func TestAttachFailureRejectionAndRelease(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name   string
-		reject bool
+		name                    string
+		reject, ack, disconnect bool
 	}{
-		{name: "handler rejects", reject: true},
+		{name: "handler rejects", reject: true, ack: true},
+		{name: "registration requested", ack: true},
+		{name: "ack lost on disconnected session", ack: true, disconnect: true},
 		{name: "release runs after close"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1179,21 +1254,39 @@ func TestAttachFailureRejectionAndRelease(t *testing.T) {
 				describe: func(context.Context, string) (tunnel.Facts, error) { return tunnel.Facts{}, nil },
 			}
 			spokeDone := make(chan error, 1)
+			registered := make(chan struct{}, 2)
 			go func() {
-				spokeDone <- ServeConn(ctx, peer, DialerConfig{Endpoint: "fixture", Logger: discardLogger()}, h)
+				spokeDone <- ServeConn(ctx, peer, DialerConfig{
+					Endpoint: "fixture", Logger: discardLogger(),
+					OnRegistered: func() { registered <- struct{}{} },
+				}, h)
 			}()
 			var captured tunnel.Session
 			released := make(chan struct{})
 			l.active = 1
-			l.attach(ctx, local, tunnel.Identity{ClusterID: "prod"}, tunnel.SessionHandlerFunc(func(_ context.Context, s tunnel.Session) (func(), error) {
+			l.attach(ctx, local, tunnel.Identity{ClusterID: "prod", RegistrationAck: tc.ack}, tunnel.SessionHandlerFunc(func(_ context.Context, s tunnel.Session) (func(), error) {
 				captured = s
 				if tc.reject {
 					return nil, errFixture
+				}
+				if tc.disconnect {
+					_ = s.Close("already lost")
 				}
 				return func() { close(released) }, nil
 			}))
 			if captured == nil {
 				t.Fatal("session handler was not called")
+			}
+			if tc.ack && !tc.reject && !tc.disconnect {
+				select {
+				case <-registered:
+				case <-time.After(time.Second):
+					t.Fatal("registration callback missing")
+				}
+				s := captured.(*session)
+				if _, err := s.client.Registered(ctx, &fleetv1.RegisteredRequest{}); err != nil {
+					t.Fatalf("duplicate registration: %v", err)
+				}
 			}
 			// The identity carried no RemoteAddr of its own, so attach must
 			// have filled it in from the connection rather than leaving it
@@ -1220,6 +1313,11 @@ func TestAttachFailureRejectionAndRelease(t *testing.T) {
 			}
 			cancel()
 			<-spokeDone
+			select {
+			case <-registered:
+				t.Fatal("unexpected registration callback")
+			default:
+			}
 		})
 	}
 }

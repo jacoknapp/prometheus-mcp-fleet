@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/authn"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/ca"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/certproof"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/tunnel"
 )
 
 // PRMPath is the RFC 9728 protected-resource metadata path for the MCP
@@ -36,6 +38,7 @@ const ProjectURL = "https://github.com/jacoknapp/prometheus-mcp-fleet"
 //	POST /enroll                                     single-use `pmf_enr_` bearer
 //	GET  /renew/challenge                            unauthenticated, see below
 //	POST /renew                                      certificate + proof, no bearer
+//	POST /renew/confirm                              replacement certificate + proof
 //	GET  /pki/bundle                                 CA bundle, unauthenticated
 //	GET  /pki/crl                                    DER CRL, unauthenticated
 //	GET  /.well-known/oauth-protected-resource/mcp   RFC 9728 metadata
@@ -46,9 +49,8 @@ const ProjectURL = "https://github.com/jacoknapp/prometheus-mcp-fleet"
 // bootstrap loop.
 //
 // /renew/challenge is unauthenticated for the same shape of reason: it is the
-// step that lets a caller authenticate at all, and what it returns is a nonce
-// with an expiry, which is neither a secret nor a capability. Everything that
-// decides anything happens at POST /renew.
+// step that lets a caller authenticate at all. POST /renew and
+// POST /renew/confirm require separate possession proofs over the challenge.
 func NewPublicMux(opts Options) (http.Handler, error) {
 	s, err := newServer(opts)
 	if err != nil {
@@ -59,6 +61,7 @@ func NewPublicMux(opts Options) (http.Handler, error) {
 	mux.Handle("POST /enroll", s.enrollmentGate(enroll))
 	mux.HandleFunc("GET /renew/challenge", s.handleRenewChallenge)
 	mux.HandleFunc("POST /renew", s.handleRenew)
+	mux.HandleFunc("POST /renew/confirm", s.handleConfirmRenew)
 	mux.HandleFunc("GET /pki/bundle", s.handlePKIBundle)
 	mux.HandleFunc("GET /pki/crl", s.handlePKICRL)
 	mux.HandleFunc("GET "+PRMPath, s.handleProtectedResourceMetadata)
@@ -212,9 +215,8 @@ func (s *server) handleRenewChallenge(w http.ResponseWriter, r *http.Request) {
 // forwards plain HTTP, so r.TLS is nil on every request that arrives in
 // production and crypto/tls never sees a spoke's certificate. A handler that
 // read r.TLS.PeerCertificates therefore refused every renewal in the field
-// while passing every test that spoke TLS directly to it — and since spoke
-// certificates live 14 days and renew at half life, the whole fleet would have
-// disconnected on day 14 needing 100 fresh enrollment tokens to recover.
+// while passing tests that spoke TLS directly to it. Every spoke would
+// eventually have needed a fresh enrollment token after expiry.
 //
 // Authentication is therefore the same construction the tunnel handshake
 // already uses, one layer up from TLS: a nonce this fleet issued, a certificate
@@ -251,38 +253,11 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.verifyRenewNonce(req.Nonce, s.clock()); err != nil {
-		s.metrics.Enrollment(ResultDenied)
-		s.log.LogAttrs(r.Context(), slog.LevelWarn, "renewal challenge refused",
-			slog.String("remote_addr", authn.SourceAddr(r)),
-			slog.String("error", err.Error()))
-		s.fail(w, r, CodeUnauthenticated,
-			"the renewal challenge is missing, expired or was not issued by this hub; "+
-				"fetch a fresh one from GET /renew/challenge")
+	peer := s.renewPeer(w, r, req.Nonce, req.Chain, s.renewGrace)
+	if peer == nil {
 		return
 	}
-
-	chain, ok := s.readChain(w, r, req.Chain)
-	if !ok {
-		return
-	}
-	// An expired certificate is accepted inside the grace period, because a
-	// spoke that has been unreachable for half a certificate lifetime otherwise
-	// has no way back: /renew would refuse it and its enrollment token was
-	// single-use and burned at install. Nothing else is relaxed -- the chain
-	// must still reach this CA, the certificate must still not be revoked, and
-	// the possession proof below must still succeed.
-	identity, expired, err := s.ca.VerifyChainAllowingExpiry(chain, s.renewGrace)
-	if err != nil {
-		s.metrics.Enrollment(ResultDenied)
-		s.log.LogAttrs(r.Context(), slog.LevelWarn, "renewal certificate refused",
-			slog.String("remote_addr", authn.SourceAddr(r)),
-			slog.String("error", err.Error()))
-		s.fail(w, r, CodeForbidden,
-			"the presented certificate is not a spoke identity issued by this hub")
-		return
-	}
-
+	identity := peer.identity
 	revoked, err := s.revokedSerials(r)
 	if err != nil {
 		s.metrics.Enrollment(ResultError)
@@ -311,7 +286,7 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 	// the key the new certificate will be issued to, and a proof that did not
 	// cover it authorised whatever CSR arrived beside it -- which, through an
 	// Ingress that sees the plaintext request, need not be the spoke's.
-	if err := certproof.Verify(chain[0], req.Signature, req.Nonce,
+	if err := certproof.Verify(peer.leaf, req.Signature, req.Nonce,
 		certproof.RenewProtocolVersion, identity.ClusterID, certproof.CSRBinding(csrDER)); err != nil {
 		s.metrics.Enrollment(ResultDenied)
 		s.security(r, EventRenewalUnproven,
@@ -323,7 +298,7 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	certPEM, cert, err := s.ca.IssueSpokeFromCSR(csrDER, identity.ClusterID)
+	certPEM, cert, err := s.ca.RenewSpokeFromCSR(csrDER, identity.ClusterID, peer.leaf)
 	if err != nil {
 		if errors.Is(err, ca.ErrCSRInvalid) {
 			s.metrics.Enrollment(ResultInvalid)
@@ -336,16 +311,15 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 	}
 	serial := ca.SerialHex(cert.SerialNumber)
 	event := EventCertRenewed
-	if expired {
-		// Recorded distinctly so a fleet-wide sweep of these is greppable: each
-		// one is a spoke that was gone longer than half a certificate lifetime.
+	if peer.expired {
+		// Record recovery with an expired credential separately from rotation.
 		event = EventCertRenewedExpired
 	}
 	s.security(r, event,
 		slog.String("cluster", identity.ClusterID),
 		slog.String("serial", serial),
 		slog.String("previous_serial", identity.CertSerial),
-		slog.Bool("was_expired", expired))
+		slog.Bool("was_expired", peer.expired))
 	s.metrics.Enrollment(ResultIssued)
 	s.writeJSON(w, r, http.StatusCreated, EnrollResponse{
 		Certificate: string(certPEM),
@@ -354,6 +328,46 @@ func (s *server) handleRenew(w http.ResponseWriter, r *http.Request) {
 		ClusterID:   identity.ClusterID,
 		Serial:      serial,
 	})
+}
+
+type renewalPeer struct {
+	identity tunnel.Identity
+	leaf     *x509.Certificate
+	expired  bool
+}
+
+// renewPeer verifies the challenge and derives the identity from the verified
+// chain. Callers still need a proof for their operation and live revocation checks.
+func (s *server) renewPeer(w http.ResponseWriter, r *http.Request, nonce []byte, chainDER [][]byte, grace time.Duration) *renewalPeer {
+	if err := s.verifyRenewNonce(nonce, s.clock()); err != nil {
+		s.metrics.Enrollment(ResultDenied)
+		s.log.LogAttrs(r.Context(), slog.LevelWarn, "renewal challenge refused",
+			slog.String("remote_addr", authn.SourceAddr(r)),
+			slog.String("error", err.Error()))
+		s.fail(w, r, CodeUnauthenticated,
+			"the renewal challenge is missing, expired or was not issued by this hub; "+
+				"fetch a fresh one from GET /renew/challenge")
+		return nil
+	}
+
+	chain, ok := s.readChain(w, r, chainDER)
+	if !ok {
+		return nil
+	}
+	// Only issuance allows the configured post-expiry grace. Confirmation
+	// uses zero: the newly installed credential must be usable right now.
+	identity, expired, err := s.ca.VerifyChainAllowingExpiry(chain, grace)
+	if err != nil {
+		s.metrics.Enrollment(ResultDenied)
+		s.log.LogAttrs(r.Context(), slog.LevelWarn, "renewal certificate refused",
+			slog.String("remote_addr", authn.SourceAddr(r)),
+			slog.String("error", err.Error()))
+		s.fail(w, r, CodeForbidden,
+			"the presented certificate is not a spoke identity issued by this hub")
+		return nil
+	}
+
+	return &renewalPeer{identity, chain[0], expired}
 }
 
 // readChain parses the DER certificates a renewal presented, leaf first.

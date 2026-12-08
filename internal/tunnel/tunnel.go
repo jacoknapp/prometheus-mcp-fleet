@@ -54,6 +54,12 @@ type Identity struct {
 	// decides which slot it occupies within that cluster. A spoke that lied
 	// about it could at worst displace its own sibling's session.
 	InstanceID string
+	// PredecessorSerial is the serial in a verified renewal leaf's signed
+	// predecessor extension. An initial enrollment has no predecessor.
+	PredecessorSerial string
+	// RegistrationAck is a per-connection preference from the handshake.
+	// When true the spoke requests notification after OnSession succeeds.
+	RegistrationAck bool
 }
 
 // Request is one allow-listed HTTP call to a spoke's Prometheus.
@@ -102,8 +108,9 @@ type Trailer struct {
 type Session interface {
 	// Identity returns the certificate-derived identity of the peer.
 	Identity() Identity
-	// Generation is the spoke process start time in Unix nanoseconds. The
-	// registry uses it to resolve reconnect races deterministically.
+	// Generation starts at the spoke process start time in Unix nanoseconds
+	// and advances when the process publishes a replacement certificate.
+	// Reconnects with the same credential retain their generation.
 	Generation() int64
 	// Do performs one Prometheus request over the tunnel. The returned
 	// Response.Body must be closed by the caller. Cancelling ctx aborts the
@@ -128,7 +135,7 @@ type Facts struct {
 	// Cluster holds the reported facts. Its ID field is advisory only: the
 	// registry overwrites it with the certificate-derived identity.
 	Cluster fleet.Cluster
-	// Generation is the spoke's process start time in Unix nanoseconds.
+	// Generation is the connection's credential generation. See Session.Generation.
 	Generation int64
 }
 

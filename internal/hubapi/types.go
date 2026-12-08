@@ -208,6 +208,14 @@ type RenewRequest struct {
 	Nonce []byte `json:"nonce"`
 }
 
+// ConfirmRenewRequest acknowledges installation of the presented replacement
+// with a proof over its DER digest and a challenge from GET /renew/challenge.
+type ConfirmRenewRequest struct {
+	Chain     [][]byte `json:"chain"`
+	Signature []byte   `json:"signature"`
+	Nonce     []byte   `json:"nonce"`
+}
+
 // EnrollResponse is the body returned by POST /enroll and POST /renew.
 type EnrollResponse struct {
 	// Certificate is the issued client certificate, PEM encoded.

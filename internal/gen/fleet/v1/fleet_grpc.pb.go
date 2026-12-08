@@ -30,8 +30,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	SpokeService_Describe_FullMethodName = "/fleet.v1.SpokeService/Describe"
-	SpokeService_Proxy_FullMethodName    = "/fleet.v1.SpokeService/Proxy"
+	SpokeService_Describe_FullMethodName   = "/fleet.v1.SpokeService/Describe"
+	SpokeService_Proxy_FullMethodName      = "/fleet.v1.SpokeService/Proxy"
+	SpokeService_Registered_FullMethodName = "/fleet.v1.SpokeService/Registered"
 )
 
 // SpokeServiceClient is the client API for SpokeService service.
@@ -49,6 +50,9 @@ type SpokeServiceClient interface {
 	// is opaque to the spoke: it never parses Prometheus JSON, which keeps the
 	// spoke tiny and forward-compatible with Thanos/Mimir/Cortex query APIs.
 	Proxy(ctx context.Context, in *ProxyRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProxyChunk], error)
+	// Registered tells a spoke that this connection can now serve routed calls.
+	// The spoke requests it in the WebSocket handshake. Delivery is idempotent.
+	Registered(ctx context.Context, in *RegisteredRequest, opts ...grpc.CallOption) (*RegisteredResponse, error)
 }
 
 type spokeServiceClient struct {
@@ -88,6 +92,16 @@ func (c *spokeServiceClient) Proxy(ctx context.Context, in *ProxyRequest, opts .
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SpokeService_ProxyClient = grpc.ServerStreamingClient[ProxyChunk]
 
+func (c *spokeServiceClient) Registered(ctx context.Context, in *RegisteredRequest, opts ...grpc.CallOption) (*RegisteredResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RegisteredResponse)
+	err := c.cc.Invoke(ctx, SpokeService_Registered_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SpokeServiceServer is the server API for SpokeService service.
 // All implementations must embed UnimplementedSpokeServiceServer
 // for forward compatibility.
@@ -103,6 +117,9 @@ type SpokeServiceServer interface {
 	// is opaque to the spoke: it never parses Prometheus JSON, which keeps the
 	// spoke tiny and forward-compatible with Thanos/Mimir/Cortex query APIs.
 	Proxy(*ProxyRequest, grpc.ServerStreamingServer[ProxyChunk]) error
+	// Registered tells a spoke that this connection can now serve routed calls.
+	// The spoke requests it in the WebSocket handshake. Delivery is idempotent.
+	Registered(context.Context, *RegisteredRequest) (*RegisteredResponse, error)
 	mustEmbedUnimplementedSpokeServiceServer()
 }
 
@@ -118,6 +135,9 @@ func (UnimplementedSpokeServiceServer) Describe(context.Context, *DescribeReques
 }
 func (UnimplementedSpokeServiceServer) Proxy(*ProxyRequest, grpc.ServerStreamingServer[ProxyChunk]) error {
 	return status.Error(codes.Unimplemented, "method Proxy not implemented")
+}
+func (UnimplementedSpokeServiceServer) Registered(context.Context, *RegisteredRequest) (*RegisteredResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Registered not implemented")
 }
 func (UnimplementedSpokeServiceServer) mustEmbedUnimplementedSpokeServiceServer() {}
 func (UnimplementedSpokeServiceServer) testEmbeddedByValue()                      {}
@@ -169,6 +189,24 @@ func _SpokeService_Proxy_Handler(srv interface{}, stream grpc.ServerStream) erro
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type SpokeService_ProxyServer = grpc.ServerStreamingServer[ProxyChunk]
 
+func _SpokeService_Registered_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisteredRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SpokeServiceServer).Registered(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SpokeService_Registered_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SpokeServiceServer).Registered(ctx, req.(*RegisteredRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SpokeService_ServiceDesc is the grpc.ServiceDesc for SpokeService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -179,6 +217,10 @@ var SpokeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Describe",
 			Handler:    _SpokeService_Describe_Handler,
+		},
+		{
+			MethodName: "Registered",
+			Handler:    _SpokeService_Registered_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

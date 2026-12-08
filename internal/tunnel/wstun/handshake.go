@@ -42,6 +42,10 @@ const ProtocolVersion = "v1"
 // birthday concern for a value that is used exactly once.
 const nonceLen = 32
 
+// renewalHeader requests a bounded handshake at an otherwise full hub. Only
+// the verified renewal leaf and a matching live session authorize overlap.
+const renewalHeader = "X-Pmf-Renewal"
+
 // maxHandshakeBytes bounds each handshake message. A certificate chain is a few
 // kilobytes; anything larger is a malformed or hostile peer, and reading it
 // unbounded before authentication would be a trivial memory exhaustion.
@@ -103,14 +107,19 @@ type clientAuth struct {
 	// other. It is advisory and authenticates nothing: it partitions sessions
 	// that have ALREADY been authenticated by the certificate.
 	InstanceID string `json:"instanceId,omitempty"`
+	// RegistrationAck requests the post-registration RPC. Older hubs ignore it.
+	RegistrationAck bool `json:"registrationAck,omitempty"`
 	// ProtocolVersion is the spoke's handshake version.
 	ProtocolVersion string `json:"protocolVersion"`
 }
 
 // serverAccept closes the exchange.
 type serverAccept struct {
-	Accepted bool   `json:"accepted"`
-	Reason   string `json:"reason,omitempty"`
+	// RegistrationAck advertises support for post-registration notification
+	// and overlapping replacement tunnels. Older hubs omit it.
+	RegistrationAck bool   `json:"registrationAck,omitempty"`
+	Accepted        bool   `json:"accepted"`
+	Reason          string `json:"reason,omitempty"`
 	// ClusterID echoes the identity the hub derived from the certificate, so a
 	// spoke can log a mismatch against what it believes it is.
 	ClusterID string `json:"clusterId,omitempty"`

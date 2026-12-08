@@ -97,6 +97,9 @@ const (
 	// evidence that a compromised spoke was disconnected rather than merely
 	// listed.
 	EventSessionRevoked = "session.revoked"
+	// EventSessionRetired records removal of superseded tunnels from routing.
+	// Requests already admitted on those tunnels can finish.
+	EventSessionRetired = "session.retired"
 	// EventCertRenewed is a successful certificate renewal.
 	EventCertRenewed = "cert.renewed"
 	// EventRenewalUnproven is a renewal that presented a trusted, unrevoked

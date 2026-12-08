@@ -453,3 +453,106 @@ func TestCloseRevokedRacesTheSlotItTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestCertificateRetirementDrainsLeases(t *testing.T) {
+	t.Parallel()
+	for _, finish := range []string{"finish", "revoke", "shutdown", "transport-release"} {
+		t.Run(finish, func(t *testing.T) {
+			t.Parallel()
+			r := mustNew(t, Options{})
+			t.Cleanup(func() { r.Close("test") })
+			old := newFakeSessionInstance("prod-eu", 1, "pod-a")
+			detach := attach(t, r, old)
+			_, first, err := r.AcquireSession("prod-eu")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, second, err := r.AcquireSession("prod-eu")
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A sibling already serves the new leaf. It keeps the cluster
+			// routable when confirmation retires the other sibling's serial.
+			fresh := newFakeSessionInstance("prod-eu", 1, "pod-b")
+			attach(t, r, fresh)
+			isOld := func(serial string) bool { return serial == old.ident.CertSerial }
+			if got := r.RetireSupersededBy(isOld); !cmp.Equal(got, []string{"prod-eu"}) {
+				t.Fatalf("retired %v", got)
+			}
+			if got := r.RetireSupersededBy(isOld); len(got) != 0 {
+				t.Fatalf("retired twice: %v", got)
+			}
+			if got, err := r.Session("prod-eu"); err != nil || got != fresh {
+				t.Fatalf("routed to %v, %v", got, err)
+			}
+			first()
+			first() // caller cleanup may run twice
+			if len(old.closes()) != 0 || !r.LiveCertSerials()[old.ident.CertSerial] {
+				t.Fatal("lost old session while the second lease was active")
+			}
+			switch finish {
+			case "finish":
+				second()
+				if !cmp.Equal(old.closes(), []string{ReplacedReason}) {
+					t.Fatalf("close reasons = %v", old.closes())
+				}
+			case "revoke":
+				if got := r.CloseRevoked(old.ident.CertSerial); !cmp.Equal(got, []string{"prod-eu"}) {
+					t.Fatalf("revoked %v", got)
+				}
+				if !cmp.Equal(old.closes(), []string{RevokedReason}) {
+					t.Fatalf("close reasons = %v", old.closes())
+				}
+			case "shutdown":
+				r.Close("shutdown")
+				if !cmp.Equal(old.closes(), []string{"shutdown"}) {
+					t.Fatalf("close reasons = %v", old.closes())
+				}
+			case "transport-release":
+				detach()
+				if r.LiveCertSerials()[old.ident.CertSerial] {
+					t.Fatal("lost transport is still marked as draining")
+				}
+			}
+			second()
+			if r.LiveCertSerials()[old.ident.CertSerial] {
+				t.Fatal("released drain still contributes certificate evidence")
+			}
+		})
+	}
+}
+
+func TestIdleCertificateRetirement(t *testing.T) {
+	t.Parallel()
+	r := mustNew(t, Options{})
+	t.Cleanup(func() { r.Close("test") })
+	if _, _, err := r.AcquireSession("missing"); !errors.Is(err, ErrUnknownCluster) {
+		t.Fatal(err)
+	}
+	old := newFakeSession("prod-eu", 1)
+	attach(t, r, old)
+	r.RetireSupersededBy(func(string) bool { return true })
+	if !cmp.Equal(old.closes(), []string{ReplacedReason}) {
+		t.Fatalf("close reasons = %v", old.closes())
+	}
+}
+
+func TestAdmissionRechecksRevocationAfterDescribe(t *testing.T) {
+	t.Parallel()
+	old := newFakeSession("prod-eu", 1)
+	revoked := false
+	r := mustNew(t, Options{IsRevoked: func(serial string) bool {
+		return revoked && serial == old.ident.CertSerial
+	}})
+	t.Cleanup(func() { r.Close("test") })
+	old.describeFn = func(int, string) (tunnel.Facts, error) {
+		revoked = true
+		return old.facts, nil
+	}
+	if _, err := r.OnSession(t.Context(), old); !errors.Is(err, ErrRejectedSession) {
+		t.Fatalf("admitted revoked candidate: %v", err)
+	}
+	if r.ConnectedCount() != 0 {
+		t.Fatal("revoked tunnel became routable")
+	}
+}

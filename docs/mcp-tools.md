@@ -346,7 +346,7 @@ One PromQL across many clusters.
 | Argument | Default | Notes |
 |---|---|---|
 | `query`* | — | Validated once at the hub before dispatch |
-| `clusters` / `labelSelector` | — | **One is required** |
+| `clusters` / `labelSelector` | clusters visible on this replica | Specify one if the visible set exceeds `maxClusters`. |
 | `mode` | `instant` | `instant` · `range` |
 | `time` | `now` | Instant mode. Relative (`now-15m`) or RFC 3339 |
 | `start` / `end` | `now-1h` / `now` | Range mode. Relative or RFC 3339 |
@@ -361,8 +361,18 @@ One PromQL across many clusters.
 `onError: "partial"` the call succeeds and carries explicit accounting:
 
 ```json
-"coverage": {"requested": 42, "ok": 37, "failed": 3, "timedOut": 2, "complete": false}
+"coverage": {"basis": "explicitClusters", "requested": 42, "ok": 37, "failed": 3, "timedOut": 2, "complete": false}
 ```
+
+`coverage.basis` identifies the source of the denominator. With `explicitClusters`,
+each distinct ID in `clusters` counts toward the total. With `localRegistry`,
+the label selector or default selection uses clusters visible to the credential
+on the responding hub replica. Other replicas may see additional matches. Pass
+the expected IDs in `clusters` to measure coverage against a known inventory.
+When the hub has configured expected cluster IDs, selector and untargeted
+fan-outs require a live tunnel for each of those IDs at target selection.
+An explicit list can still return per-cluster coverage during reconnection.
+The firing-alerts resource also reports `localRegistry` coverage.
 
 The preamble states *"Partial result: 37 of 42 clusters."* — because a model
 comparing clusters will otherwise confidently report a minimum that is simply
@@ -432,6 +442,7 @@ a model can self-correct in one turn:
 | `QUERY_TIMEOUT` | Upstream took too long | Narrow the range |
 | `TSDB_STATS_UNAVAILABLE` | Endpoint disabled upstream | Use `count by(__name__)` |
 | `NO_SELECTOR_TOO_BROAD` | Untargeted fan-out refused | Add `clusters` or `labelSelector` |
+| `INVENTORY_NOT_READY` | This hub replica lacks a tunnel required by its configured expected inventory | Retry the fan-out or pass explicit cluster IDs |
 | `NO_CLUSTERS_MATCHED` | The selector matched nothing this key can reach | Loosen the selector; `list_clusters` |
 | `ALL_CLUSTERS_FAILED` | Every selected cluster failed; `input.firstFailure` names the first | Retryable only if some failure was; otherwise fix the query |
 | `INVALID_ARGUMENT` | An argument the hub refused before any upstream call, e.g. a range-vector selector on `query`, format `json` under a scope cap | Follow the `hint` |

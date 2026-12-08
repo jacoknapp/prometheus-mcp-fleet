@@ -39,11 +39,11 @@ func (s *keyStub) ListKeys(ctx context.Context, class fleet.KeyClass) ([]*fleet.
 	return s.Store.ListKeys(ctx, class)
 }
 
-func (s *keyStub) Prune(ctx context.Context, retain time.Duration) (store.PruneResult, error) {
+func (s *keyStub) Prune(ctx context.Context, retain, grace time.Duration) (store.PruneResult, error) {
 	if s.pruneErr != nil {
 		return store.PruneResult{}, s.pruneErr
 	}
-	return s.Store.Prune(ctx, retain)
+	return s.Store.Prune(ctx, retain, grace)
 }
 
 func (s *keyStub) PutKeyIfNoUsable(

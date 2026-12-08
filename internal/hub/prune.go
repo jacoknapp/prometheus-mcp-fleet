@@ -33,14 +33,10 @@ import (
 // loser of a CAS finds the work already done on its next pass.
 func (h *hub) runStatePrune(ctx context.Context) {
 	interval := h.cfg.StatePruneInterval
-	// The renew grace is what makes retention safe to set to zero. /renew
-	// honours a certificate for RenewGrace past its own expiry, so a
-	// revocation entry still refuses something until then; pruning it at
-	// expiry + retention alone would, with a short retention, hand a revoked
-	// spoke its identity back through /renew for the rest of the grace
-	// period. An expired key has no such afterlife and is merely kept a
-	// little longer than it needed to be.
-	retain := h.cfg.StateRetention + h.cfg.RenewGrace
+	// The store adds RenewGrace separately. Routine predecessor retirements
+	// are safe to remove after that grace; admin revocations retain the
+	// additional forensic history.
+	retain := h.cfg.StateRetention
 	if interval <= 0 {
 		h.logger.InfoContext(ctx, "state pruning is disabled; the state Secret will grow without bound",
 			"remedy", "set --state-prune-interval, or prune by hand per the runbook")
@@ -95,7 +91,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // pruneOnce runs a single pass and reports what it removed.
 func (h *hub) pruneOnce(ctx context.Context, retain time.Duration) {
-	res, err := h.store.Prune(ctx, retain)
+	res, err := h.store.Prune(ctx, retain, h.cfg.RenewGrace)
 	if err != nil {
 		// Not fatal, and not even a warning worth waking anybody: the state
 		// is unchanged, the next pass tries again, and the size gauge is
@@ -109,6 +105,6 @@ func (h *hub) pruneOnce(ctx context.Context, retain time.Duration) {
 	h.logger.LogAttrs(ctx, slog.LevelInfo, "pruned state records that can no longer affect a decision",
 		slog.Int("keys", res.Keys),
 		slog.Int("revoked_certs", res.RevokedCerts),
-		slog.String("retained_for", retain.String()))
+		slog.String("audit_retention", retain.String()))
 	h.metrics.StatePruned(res.Keys, res.RevokedCerts)
 }

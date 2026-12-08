@@ -4,7 +4,6 @@
 package hub
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -51,10 +50,11 @@ func (h *hub) buildMCP() (*mcpsurface.Server, error) {
 		return nil, errors.New("build the MCP server: credential verifier is required")
 	}
 	tools, _ := mcptools.New(mcptools.Options{
-		Prometheus: h.proxy,
-		Clusters:   h.registry,
-		Logger:     h.logger,
-		Metrics:    h.metrics,
+		Prometheus:       h.proxy,
+		Clusters:         h.registry,
+		ExpectedClusters: h.cfg.ExpectedClusters,
+		Logger:           h.logger,
+		Metrics:          h.metrics,
 		// MaxLookback is left at the tool layer's default. The hub previously
 		// tightened it to 30 days for no articulable reason — a magic number
 		// that silently overrode a documented package default. Per-key
@@ -62,7 +62,7 @@ func (h *hub) buildMCP() (*mcpsurface.Server, error) {
 		// and change it, not in a constant here.
 		FanoutConcurrency: 0, // package default
 	})
-	// PrincipalVerifier always returns a non-nil verifier, which is the only
+	// TokenVerifier always returns a non-nil verifier, which is the only
 	// configuration error mcpsurface.New can report. All remaining values are
 	// either constants or accepted zero/default values.
 	srv, _ := mcpsurface.New(mcpsurface.Options{
@@ -71,20 +71,8 @@ func (h *hub) buildMCP() (*mcpsurface.Server, error) {
 		Version:      h.build.Version,
 		Instructions: mcpInstructions,
 		Logger:       h.logger,
-		// An agent key is presented as a bearer token. The verifier enforces
-		// the class, so an admin key offered here is rejected rather than
-		// silently accepted with elevated rights.
-		//
-		// PrincipalVerifier is not optional decoration: the SDK hands a tool
-		// handler its own request rather than the HTTP request, so without it
-		// the token authenticates at the transport but the principal never
-		// reaches the tool layer and every call fails authorization.
-		Verifier: mcpsurface.PrincipalVerifier(
-			h.verifier.TokenVerifier(fleet.ClassAgent),
-			func(ctx context.Context, tok string) (*fleet.Principal, error) {
-				return h.verifier.Verify(ctx, tok, fleet.ClassAgent)
-			},
-		),
+		// Authenticate an agent key and carry its principal to the tools.
+		Verifier:            h.verifier.TokenVerifier(fleet.ClassAgent),
 		ResourceMetadataURL: h.resourceMetadataURL(),
 		MaxRequestBodyBytes: maxMCPRequestBytes,
 		KeepAlive:           mcpKeepAlive,

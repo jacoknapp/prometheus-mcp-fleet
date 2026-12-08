@@ -223,6 +223,9 @@ func (l *listener) attach(ctx context.Context, conn net.Conn, id tunnel.Identity
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
+		if id.RegistrationAck {
+			l.notifyRegistered(ctx, sess)
+		}
 		l.watch(ctx, sess)
 		if release != nil {
 			release()
@@ -230,6 +233,37 @@ func (l *listener) attach(ctx context.Context, conn net.Conn, id tunnel.Identity
 		l.forget(sess)
 		l.release()
 	}()
+}
+
+// notifyRegistered runs after admission on the session watcher. A timed-out
+// reply leaves delivery uncertain, so retry the idempotent RPC while the
+// session can still serve. A busy replica must not lose a working route over
+// a missed acknowledgement.
+func (l *listener) notifyRegistered(ctx context.Context, sess *session) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(sess.ctx, cancel) //nolint:contextcheck // This adds session closure as a cancellation edge to the listener's context.
+	defer stop()
+	const initialBackoff = 250 * time.Millisecond
+	delay := initialBackoff
+	for {
+		attempt, end := context.WithTimeout(ctx, l.hsTO)
+		_, err := sess.client.Registered(attempt, &fleetv1.RegisteredRequest{})
+		end()
+		if err == nil {
+			return
+		}
+		if delay == initialBackoff && ctx.Err() == nil {
+			l.log.WarnContext(ctx, "retrying tunnel registration notification",
+				slog.String("cluster", sess.identity.ClusterID), slog.Any("err", err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, 5*time.Second)
+	}
 }
 
 // newSession builds the gRPC client over an already-accepted connection.

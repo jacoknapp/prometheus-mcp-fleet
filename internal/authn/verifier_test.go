@@ -483,6 +483,45 @@ func TestVerifyTouchesKeyAsynchronously(t *testing.T) {
 	}
 }
 
+// pausedKeyLookup lets a cold verification resume after its listener's shutdown
+// deadline. The credential remains valid while background writes are draining.
+type pausedKeyLookup struct {
+	KeyStore
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (s *pausedKeyLookup) GetKey(ctx context.Context, kid string) (*fleet.Key, error) {
+	close(s.entered)
+	<-s.resume
+	return s.KeyStore.GetKey(ctx, kid)
+}
+
+func TestCloseDropsTouchFromInflightVerification(t *testing.T) {
+	t.Parallel()
+	gate := &pausedKeyLookup{entered: make(chan struct{}), resume: make(chan struct{})}
+	v, store, _, _ := newTestVerifier(t, func(o *Options) {
+		gate.KeyStore = o.Store
+		o.Store = gate
+	})
+	raw, key := mintKey(t, store, v.hasher, fleet.ClassAgent, nil)
+	verified := make(chan error, 1)
+	go func() {
+		_, err := v.Verify(t.Context(), raw, fleet.ClassAgent)
+		verified <- err
+	}()
+	<-gate.entered
+	v.Close()
+	close(gate.resume)
+	if err := <-verified; err != nil {
+		t.Fatalf("in-flight verification failed: %v", err)
+	}
+	v.Close()
+	if _, ok := store.touchedAt(key.KID); ok {
+		t.Fatal("verification started a last-used write after Close")
+	}
+}
+
 func TestVerifyTouchFailureNeverFailsTheRequest(t *testing.T) {
 	t.Parallel()
 	v, store, _, _ := newTestVerifier(t, nil)

@@ -126,7 +126,7 @@ Everything a pod does is a consequence of the connection it dialed:
 - serve allow-listed Prometheus requests the hub sends down the tunnel;
 - re-validate each of those against its own copy of the allow-list;
 - recompute cluster facts on a slow timer and answer `Describe` from cache;
-- renew its client certificate at half its lifetime, by signing a challenge
+- renew its client certificate daily, by signing a challenge
   from the hub rather than by presenting it at the TLS layer;
 - reconnect with full-jitter backoff when the connection drops.
 
@@ -317,7 +317,7 @@ flowchart LR
     SPOKE --> BURN{"burn/redeem atomically"}
     BURN -->|already used or over cap| SEC["409 + security event"]
     BURN --> ISSUE["CA mints its OWN subject<br/>CSR subject/SANs discarded"]
-    ISSUE --> CERT["cert · 14 days<br/>URI SAN pmf://domain/spoke/id"]
+    ISSUE --> CERT["cert · 7 days<br/>URI SAN pmf://domain/spoke/id"]
     CERT --> TUN["tunnel: in-band proof of possession"]
     CERT -->|"at 50% life, signed challenge"| RENEW["renew, no token"]
 ```
@@ -351,7 +351,7 @@ query. See [docs/security.md](security.md).
 | Prometheus down, spoke up | Spoke's own probe | Cluster reports `degraded` with a reason — the agent gets the truth, not a timeout | Automatic |
 | Hub restart | — | Agents get connection errors; registry rebuilds as spokes reconnect. Monitoring itself is unaffected | Seconds |
 | Hub Secret unreadable (RBAC) | Startup | Hub fails readiness with an error naming the missing rule | Fix the Role |
-| CA key lost | Renewals start failing | Spokes work until their certificates expire, at most 14 days, then all must re-enroll | Restore the Secret |
+| CA key lost | Renewals start failing | Spokes work until their certificates expire, at most 7 days with the default lifetime, then all must re-enroll | Restore the Secret |
 | Enrollment token replayed | Atomic burn | 409 and a security event — it means the install secret leaked | Investigate |
 | Agent requests an enormous range | Byte cap during read | Explicit truncation with a hint to raise `step` | Agent self-corrects |
 | Agent abandons a query | `RST_STREAM` | Upstream query aborted in-cluster within one round trip | Immediate |

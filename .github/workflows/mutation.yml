@@ -12,8 +12,8 @@
 #
 #   1. Runtime. Every mutant relinks and reruns its package's tests, so a full
 #      sweep is tens of minutes. On every push to every pull request that is a
-#      tax paid per commit rather than per merge. Fix: shard the package list
-#      across a matrix.
+#      tax paid per commit rather than per merge. The weekly sweep distributes
+#      packages across runners to fit within the per-job timeout.
 #
 #   2. Gremlins derives each mutant's timeout from how long the unmutated test
 #      binary took. On a loaded runner a package with timing-dependent tests
@@ -42,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       packages:
-        description: "Space-separated import paths. Empty means every package."
+        description: "Space-separated package paths. Empty runs the full sweep."
         required: false
         type: string
 
@@ -58,9 +58,16 @@ env:
 
 jobs:
   mutate:
-    name: gremlins
+    name: gremlins (shard ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.packages && '[0]' || '[0,1,2,3,4,5,6,7]') }}
+    env:
+      MUTATION_SHARD: ${{ matrix.shard }}
+      MUTATION_SHARDS: ${{ strategy.job-total }}
     permissions:
       contents: read
     steps:
@@ -89,19 +96,23 @@ jobs:
       - name: Mutation test
         id: mutate
         continue-on-error: true
+        env:
+          PACKAGES: ${{ inputs.packages }}
         run: |
           set -o pipefail
-          ./hack/mutation.sh ${{ inputs.packages }} 2>&1 | tee mutation.log
+          read -r -a packages <<< "${PACKAGES}"
+          ./hack/mutation.sh "${packages[@]}" 2>&1 | tee mutation.log
 
       - name: Summarise
-        if: always()
+        if: always() && steps.mutate.outcome != 'skipped'
+        env:
+          MUTATION_OUTCOME: ${{ steps.mutate.outcome }}
         run: |
           {
-            echo '## Mutation testing'
+            echo "## Mutation testing (shard ${MUTATION_SHARD})"
             echo
-            if [ "${{ steps.mutate.outcome }}" = failure ]; then
-              echo 'A package scored below its baseline in'
-              echo '`hack/mutation-baseline.txt`, or produced no score at all.'
+            if [ "${MUTATION_OUTCOME}" = failure ]; then
+              echo 'A package fell below its floor in hack/mutation-baseline.txt or produced no score.'
               echo 'Every surviving mutant is one of three things: a missing'
               echo 'assertion, an equivalent mutant, or a real defect. If it is'
               echo 'the second, lower the baseline and say why in the commit'
@@ -114,9 +125,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the full log
-        if: always()
+        if: always() && steps.mutate.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutation-log
+          name: mutation-log-${{ matrix.shard }}
           path: mutation.log
           retention-days: 30

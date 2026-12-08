@@ -43,6 +43,11 @@ already in the incident it was written for.
 
 ## Decision
 
+The [current spoke renewal defaults](../configuration.md#pki)
+are seven days of validity and one day of grace. The example below records
+the original timings. The CA rotation gates derive their durations from
+the configured values.
+
 **Issuance and verification stop sharing a list.**
 
 * The **active signer** is one keypair — `CA.Certificate()` and the private half

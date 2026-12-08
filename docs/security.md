@@ -54,7 +54,7 @@ a query.
 | Admin | `pmf_adm_` | Operator, IaC | 90 days | Mint and revoke keys, mint enrollments, CA operations | Admin listener only |
 | Agent | `pmf_agt_` | AI agent runtime | 90 days, or none when minted `--no-expiry` | Call the MCP tools its scope permits | MCP listener only |
 | Enrollment | `pmf_enr_` | Spoke install | 15 minutes, **reusable when minted by `hub enroll create`** | Exchange a CSR for a certificate | Public listener |
-| Spoke identity | X.509 | Spoke pod | 14 days, auto-renewed | Serve one cluster | Tunnel handshake and `POST /renew` |
+| Spoke identity | X.509 | Spoke pod | 7 days, renewed daily | Serve one cluster | Tunnel handshake and `POST /renew` |
 
 **On agent key expiry.** Expiry is a weak control here and is not treated as a
 strong one. Nothing rotates an agent key: its holder is a configuration file
@@ -224,11 +224,19 @@ exactly `/spoke/<id>` with `<id>` matching
 `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`. The common name is ignored for identity
 purposes — it is decoration.
 
-**Renewal** happens at half of the certificate's lifetime with ±10% jitter, so
-100 spokes do not stampede. No enrollment token is involved. Below 10% remaining
-the spoke alarms; past expiry it still has `--renew-grace` (default 30 days) to
-renew with the same possession proof, given a non-revoked serial. Only past that
-grace window does it need a fresh enrollment token.
+**Renewal** runs by 24 hours of certificate age, or at half life for short
+certificates. A spoke saves the replacement and waits for its tunnels to be
+routable before proving possession at `POST /renew/confirm`. The signed
+replacement identifies the predecessor. Routine retirement blocks new work
+under that certificate and lets assigned queries finish. Operator revocation
+still closes active and draining tunnels immediately on the handling hub.
+Peers apply the same policy as they refresh the shared denylist. The
+certificate's expiry bounds the lifetime of every tunnel it admits.
+
+The seven-day validity and one-day renewal-only grace cover a week offline
+even when the spoke last renewed the day before disconnecting. Grace still
+requires possession of an unrevoked certificate. After that window the spoke
+needs a fresh enrollment token.
 
 Renewal is **not** mutual TLS. It cannot be: the Ingress terminates TLS, so the
 hub sees no client certificate on any request, and a route that read
@@ -250,12 +258,12 @@ checked against its redemption cap on every redemption.
 
 **Revocation** is a hub-side denylist keyed on certificate serial, consulted on
 every tunnel handshake and on every renewal (including a grace-period renewal of
-an already-expired certificate). The handshake reads it through a 30-second
-cache that refreshes immediately when the revocation epoch moves, so a newly
-revoked serial can still be admitted for up to one cache lifetime on a replica
-that has not yet noticed -- the arithmetic in "Revocation terminates live
-sessions" below already includes it. When the credential store is unreachable
-the cache keeps serving its last good list rather than disconnecting the
+an already-expired certificate). The hub handling an admin revocation applies
+the committed serial to its handshake cache before closing live sessions.
+Peers learn the revocation through the shared store. A peer can admit a newly
+revoked serial for up to one 30-second cache lifetime, as accounted for in
+"Revocation terminates live sessions" below. When the credential store is
+unreachable the cache keeps serving its last good list rather than disconnecting the
 fleet, which is fail-open for exactly the serials revoked during the outage;
 `promfleet_hub_revocation_refresh_timestamp_seconds` exists so that state is a
 page (`PrometheusMCPHubRevocationStale`), not a forensic discovery.
@@ -266,7 +274,7 @@ hub is the only verifier.
 
 **Certificate lifetime is not a backstop against a stolen key.** It used to be:
 a 14-day certificate expired and `/renew` refused it. Since renewal accepts an
-expired certificate within `--renew-grace` (30 days by default), and renewal is
+expired certificate within `--renew-grace` (24 hours by default), and renewal is
 authenticated by proof of possession of the private key, whoever holds that key
 can renew indefinitely — each renewal issuing a fresh 14-day certificate. The
 44-day figure that follows from the two defaults is the window only for an
@@ -303,7 +311,7 @@ handshake-only behaviour, so if you are verifying this, check for the
 `session.revoked` event rather than assuming.
 
 **If the CA key is lost:** existing spokes keep working until their certificates
-expire, at most 14 days, and no renewal succeeds in the meantime. Recovery is
+expire, at most 7 days with the default lifetime, and no renewal succeeds in the meantime. Recovery is
 restoring the Secret. Without a backup it is a break-glass re-enrollment of every
 cluster. Back it up, and test the restore.
 

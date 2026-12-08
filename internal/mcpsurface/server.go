@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/authn"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
 )
 
@@ -287,44 +288,8 @@ func ProtocolError(code int64, format string, args ...any) error {
 	return &jsonrpc.Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
-// PrincipalExtraKey is the key under which [PrincipalVerifier] stores the
-// verified principal in auth.TokenInfo.Extra.
-const PrincipalExtraKey = "github.com/jacoknapp/prometheus-mcp-fleet/principal"
-
-// PrincipalVerifier adapts an [authn.Verifier] into a [TokenVerifier] that
-// additionally carries the verified [fleet.Principal] to the tool layer.
-//
-// base should be authn.Verifier.TokenVerifier(class): it produces the
-// auth.TokenInfo the SDK middleware requires, including the expiry the
-// middleware refuses to run without. resolve should be authn.Verifier.Verify
-// for the same class; it runs immediately afterwards and is served from that
-// verifier's positive cache, so the second call is a map lookup rather than a
-// second HMAC and a second store read.
-//
-// The principal travels in TokenInfo.Extra rather than in the request context
-// because the SDK hands a tool handler its request, not the HTTP request the
-// context belongs to. [fleet.Principal] carries no secret material, which is
-// what makes that safe.
-func PrincipalVerifier(
-	base TokenVerifier,
-	resolve func(ctx context.Context, token string) (*fleet.Principal, error),
-) TokenVerifier {
-	return func(ctx context.Context, token string, req *http.Request) (*auth.TokenInfo, error) {
-		info, err := base(ctx, token, req)
-		if err != nil {
-			return nil, err
-		}
-		p, err := resolve(ctx, token)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", auth.ErrInvalidToken, err)
-		}
-		if info.Extra == nil {
-			info.Extra = make(map[string]any, 1)
-		}
-		info.Extra[PrincipalExtraKey] = p
-		return info, nil
-	}
-}
+// PrincipalExtraKey identifies the verified principal in auth.TokenInfo.Extra.
+const PrincipalExtraKey = authn.PrincipalExtraKey
 
 // StaticTokenVerifier returns a [TokenVerifier] that accepts exactly one
 // credential and resolves it to one principal.
@@ -333,8 +298,7 @@ func PrincipalVerifier(
 // credentials come from the environment rather than from an authorization
 // server, and for tests. It is not appropriate for the HTTP listener: a single
 // shared secret cannot be revoked without restarting the process and gives
-// every caller the same scope. Use [PrincipalVerifier] over an authn.Verifier
-// there.
+// every caller the same scope. Use [authn.Verifier.TokenVerifier] there.
 //
 // The comparison is constant time. An empty token is refused outright rather
 // than matching an unset credential.

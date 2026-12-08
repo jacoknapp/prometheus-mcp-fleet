@@ -69,8 +69,8 @@ startup error naming the rule you are missing.
 | `--ca-rotation-enabled` | `true` | Let the hub rotate its own signing root: publish the successor, switch signing once every spoke trusts it, and retire the outgoing root only when no live session still chains to it. Requires `--state-backend=secret`. See [ADR-0015](adr/0015-ca-rotation.md). |
 | `--ca-rotate-at-remaining-fraction` | `0.2` | Fraction of the signing root's life remaining at which rotation begins. |
 | `--ca-rotation-poll-interval` | `5m` | How often each replica re-reads the CA Secret to notice a rotation another replica started. |
-| `--spoke-cert-ttl` | `336h` (14d) | Lifetime of an issued spoke certificate. Spokes renew at half life with jitter. |
-| `--renew-grace` | `720h` (30d) | How long after expiry `/renew` still accepts a spoke's certificate, given a valid possession proof and an unrevoked serial. `0` restores strict expiry. See [Renewing an expired certificate](spoke-enrollment.md#renewing-an-expired-certificate). |
+| `--spoke-cert-ttl` | `168h` (7d) | Lifetime of an issued spoke certificate. Spokes renew within 24 hours, or at half life for shorter certificates. |
+| `--renew-grace` | `24h` (1d) | How long after expiry `/renew` still accepts a spoke's certificate, given a valid possession proof and an unrevoked serial. `0` restores strict expiry. See [Renewing an expired certificate](spoke-enrollment.md#renewing-an-expired-certificate). |
 
 ### Credentials
 
@@ -79,7 +79,7 @@ startup error naming the rule you are missing.
 | `--enrollment-token-ttl` | `15m` | Lifetime of an enrollment token. Applies whether the token is reusable (the default) or `--single-use`; a reusable token still expires, it just can be redeemed more than once before it does. |
 | `--agent-key-ttl` | `2160h` (90d) | Default lifetime of a minted agent key, and the maximum a create request may ask for. Nothing rotates agent keys automatically, so expiry here is an outage on a timer; a key may also be minted with no expiry at all (`--no-expiry`, agent keys only). |
 | `--admin-key-ttl` | `2160h` (90d) | Default and maximum lifetime of a minted admin key, including the bootstrap key printed on first start. Separate from `--agent-key-ttl` on purpose: relaxing agent expiry must not silently relax the credential that mints credentials, and unlike an agent key an admin key can never be minted without an expiry. |
-| `--state-retention` | `720h` (30d) | How long an expired credential or a revocation for an already-expired certificate is kept before the hub prunes it, **on top of `--renew-grace`** (a revoked certificate can still reach `/renew` for that long after it expires, so the hub never prunes inside it). A forensics window, not a safety margin: nothing pruned can change an answer, even at `0`. |
+| `--state-retention` | `720h` (30d) | How long an expired credential or a revocation for an already-expired certificate is kept before the hub prunes it, on top of `--renew-grace`. Automatic certificate retirement records are kept through the grace window. |
 | `--state-prune-interval` | `6h` | How often each replica prunes the state document, jittered ±20% so replicas started together do not wake in lockstep. Every replica runs its own pruner; no leader election is needed, because the sweep is a compare-and-swap and the losers find the work already done. `0` disables pruning entirely, which leaves the Secret growing toward its 700 KiB write ceiling with only `PrometheusMCPHubStateSecretLarge` to catch it. |
 | `--pepper-file` | `<data-dir>/pepper.key` | Out-of-database HMAC pepper. Generated on first start. |
 
@@ -96,6 +96,7 @@ widen them past what is set here.
 | `--max-response-bytes` | `32Mi` | Maximum accepted from one upstream response, enforced **during** the read and applied to the decompressed size. |
 | `--max-inflight-per-cluster` | `8` | Per-cluster in-flight limit. Over it returns a retryable "busy", not an unbounded queue. |
 | `--max-response-budget-bytes` | `256Mi` | Process-wide budget for response bytes actively IN TRANSFER. It is reserved before the upstream call and released the moment it returns, so it does not cover the decoded and rendered copies a tool call still holds afterwards — set the pod memory limit to several times this, not equal to it. |
+| `--expected-clusters` | empty | Comma-separated cluster IDs that must have a local tunnel before a selector or untargeted `fanout_query` may run. |
 | `--max-spokes` | `0` | Optional cap on concurrent spoke sessions per hub replica. `0` means no limit. It counts sessions, not clusters — a cluster holds one per spoke pod. |
 | `--facts-poll-interval` | `60s` | How often cluster facts are refreshed. Unchanged facts cost about 40 bytes. |
 | `--enable-status-config` | `false` | Ungates `/api/v1/status/config`. **Leave this off** unless you have audited your scrape configurations — they routinely contain bearer tokens in plain text. |

@@ -23,29 +23,17 @@ import (
 const DefaultRevocationInterval = 15 * time.Second
 
 // RevocationEnforcerOptions configures [NewRevocationEnforcer]. Sessions and
-// IsRevoked are required; every other field has a documented default.
+// Lookup are required; every other field has a documented default.
 type RevocationEnforcerOptions struct {
 	// Sessions is the hub's live spoke sessions. Required.
 	Sessions SessionCloser
-	// IsRevoked reports whether a certificate serial has been revoked.
-	// Required.
-	//
-	// Pass the same predicate the tunnel handshake consults. That one already
-	// reads the shared revocation list and already refreshes itself when the
-	// revocation epoch moves, so sharing it means admission and eviction can
-	// never disagree about what is revoked, and a replica learns about a
-	// revocation performed elsewhere through one mechanism rather than two.
-	//
-	// It is called with no lock held and may reach the credential store. A
-	// predicate that fails closed on its cached data -- the shipped one does --
-	// keeps a store outage from disconnecting the fleet.
-	IsRevoked func(serial string) bool
-	// Refresh, when set, is called at the top of every sweep to re-read the
-	// revocation list from the store. It exists for the replica with no live
-	// sessions: nothing there ever consults IsRevoked, so without this the
-	// list -- and the staleness gauge that watches it -- would go stale on a
-	// perfectly healthy idle replica. Errors are the predicate's own concern;
-	// this call is best-effort by design.
+	// Lookup reports the current cached revocation for an admitting serial.
+	// Required. Use the same cache as the tunnel handshake.
+	Lookup func(serial string) (RevokedCert, bool)
+	// Refresh, when set, reloads the cache at the top of each timed sweep.
+	// It keeps revocation state and its staleness gauge up to date on idle
+	// replicas as well. Refresh errors leave the last known revocations in
+	// effect.
 	Refresh func(ctx context.Context)
 	// Interval is how often live sessions are checked. Zero means
 	// [DefaultRevocationInterval]; it must not be negative.
@@ -56,32 +44,16 @@ type RevocationEnforcerOptions struct {
 	Metrics Metrics
 }
 
-// RevocationEnforcer disconnects spokes whose certificate has been revoked.
-//
-// It exists because revocation is checked when a tunnel is established and
-// nowhere else, so on its own it stops the next connection while the current
-// one keeps serving -- potentially for the rest of the certificate's life,
-// which is exactly the window an incident cares about. Closing the session at
-// the moment of revocation covers the replica that served the admin request
-// ([Options.Sessions]); this covers the others.
-//
-// It has to be a poll. A session is pinned to the hub replica that accepted
-// it, there is deliberately no hub-to-hub forwarding, and the revocation list
-// is the only thing all the replicas share. So each replica asks, on a short
-// timer, whether any spoke it is holding has been revoked -- and asks it of
-// the same cache the handshake uses, which is epoch-gated and therefore costs
-// a version check rather than a list read on the overwhelming majority of
-// passes.
-//
-// It is safe for concurrent use, and [RevocationEnforcer.Enforce] is
-// idempotent: a session already closed is simply not there to close again.
+// RevocationEnforcer removes revoked spoke sessions on every replica. A
+// superseded certificate drains admitted calls while an operator revocation
+// closes its transport immediately, including any earlier drain.
 type RevocationEnforcer struct {
-	sessions  SessionCloser
-	isRevoked func(serial string) bool
-	refresh   func(ctx context.Context)
-	interval  time.Duration
-	log       *slog.Logger
-	metrics   Metrics
+	sessions SessionCloser
+	lookup   func(serial string) (RevokedCert, bool)
+	refresh  func(ctx context.Context)
+	interval time.Duration
+	log      *slog.Logger
+	metrics  Metrics
 }
 
 // NewRevocationEnforcer validates opts and returns the enforcer. Nothing runs
@@ -90,18 +62,18 @@ func NewRevocationEnforcer(opts RevocationEnforcerOptions) (*RevocationEnforcer,
 	switch {
 	case opts.Sessions == nil:
 		return nil, errors.New("hubapi: RevocationEnforcerOptions.Sessions is required")
-	case opts.IsRevoked == nil:
-		return nil, errors.New("hubapi: RevocationEnforcerOptions.IsRevoked is required")
+	case opts.Lookup == nil:
+		return nil, errors.New("hubapi: RevocationEnforcerOptions.Lookup is required")
 	case opts.Interval < 0:
 		return nil, errors.New("hubapi: RevocationEnforcerOptions.Interval is negative")
 	}
 	e := &RevocationEnforcer{
-		sessions:  opts.Sessions,
-		isRevoked: opts.IsRevoked,
-		refresh:   opts.Refresh,
-		interval:  opts.Interval,
-		log:       opts.Logger,
-		metrics:   opts.Metrics,
+		sessions: opts.Sessions,
+		lookup:   opts.Lookup,
+		refresh:  opts.Refresh,
+		interval: opts.Interval,
+		log:      opts.Logger,
+		metrics:  opts.Metrics,
 	}
 	if e.interval == 0 {
 		e.interval = DefaultRevocationInterval
@@ -128,12 +100,6 @@ func (e *RevocationEnforcer) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			if e.refresh != nil {
-				// The refresh is driven from HERE, not only from handshakes:
-				// on a replica with no live sessions the predicate below is
-				// never consulted, the cache would never re-read the store,
-				// and the staleness alert built to expose a broken store
-				// would fire on a perfectly healthy idle replica -- the one
-				// way to teach operators to silence it.
 				e.refresh(ctx)
 			}
 			e.Enforce(ctx)
@@ -141,23 +107,39 @@ func (e *RevocationEnforcer) Run(ctx context.Context) {
 	}
 }
 
-// Enforce runs one pass and returns one cluster ID per session it closed,
-// sorted, so len is the session count. It returns nil when nothing was
-// revoked, which is the ordinary case.
-//
-// ctx is used for the audit record only. The pass itself is not cancellable:
-// once a session has been identified as revoked, abandoning the close halfway
-// would leave it serving.
+// Enforce runs one pass and returns the cluster IDs of affected sessions,
+// sorted, including duplicates when a cluster has several sessions.
 func (e *RevocationEnforcer) Enforce(ctx context.Context) []string {
-	closed := e.sessions.CloseRevokedBy(e.isRevoked)
-	if len(closed) == 0 {
-		return nil
+	retired := e.sessions.RetireSupersededBy(func(serial string) bool {
+		revocation, ok := e.lookup(serial)
+		return ok && revocation.Superseded
+	})
+	closed := e.sessions.CloseRevokedBy(func(serial string) bool {
+		revocation, ok := e.lookup(serial)
+		return ok && !revocation.Superseded
+	})
+	e.audit(ctx, retired, true)
+	e.audit(ctx, closed, false)
+
+	affected := slices.Concat(retired, closed)
+	slices.Sort(affected)
+	return affected
+}
+
+func (e *RevocationEnforcer) audit(ctx context.Context, affected []string, superseded bool) {
+	if len(affected) == 0 {
+		return
 	}
-	clusters := uniqueSorted(closed)
-	securityEvent(ctx, e.log, e.metrics, EventSessionRevoked, systemActor, "",
-		slog.Int("sessions", len(closed)),
-		slog.String("clusters", strings.Join(clusters, ",")))
-	return closed
+	securityEvent(ctx, e.log, e.metrics, sessionEvent(superseded), systemActor, "",
+		slog.Int("sessions", len(affected)),
+		slog.String("clusters", strings.Join(uniqueSorted(affected), ",")))
+}
+
+func sessionEvent(superseded bool) string {
+	if superseded {
+		return EventSessionRetired
+	}
+	return EventSessionRevoked
 }
 
 // uniqueSorted returns the distinct values of ids, sorted. The input is one

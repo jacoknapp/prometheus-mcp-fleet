@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,12 +34,15 @@ type fakeSessions struct {
 	revoked map[string]string
 	// closed is what CloseRevoked answers with.
 	closed []string
-	// onClose, when set, runs at the start of every call.
-	onClose func()
+	// draining holds sessions that no longer accept new work.
+	draining map[string]string
+	// Hooks run outside the fake's lock.
+	onClose  func()
+	onRetire func()
 }
 
 func newFakeSessions() *fakeSessions {
-	return &fakeSessions{revoked: map[string]string{}}
+	return &fakeSessions{revoked: map[string]string{}, draining: map[string]string{}}
 }
 
 func (f *fakeSessions) CloseRevoked(serials ...string) []string {
@@ -64,6 +68,9 @@ func (f *fakeSessions) CloseRevokedBy(isRevoked func(string) bool) []string {
 	for serial, cluster := range f.revoked {
 		live[serial] = cluster
 	}
+	for serial, cluster := range f.draining {
+		live[serial] = cluster
+	}
 	hook := f.onClose
 	f.mu.Unlock()
 	if hook != nil {
@@ -76,6 +83,30 @@ func (f *fakeSessions) CloseRevokedBy(isRevoked func(string) bool) []string {
 			out = append(out, cluster)
 			f.mu.Lock()
 			delete(f.revoked, serial)
+			delete(f.draining, serial)
+			f.mu.Unlock()
+		}
+	}
+	return uniqueSorted(out)
+}
+
+func (f *fakeSessions) RetireSupersededBy(isSuperseded func(string) bool) []string {
+	f.mu.Lock()
+	live := make(map[string]string, len(f.revoked))
+	for serial, cluster := range f.revoked {
+		live[serial] = cluster
+	}
+	f.mu.Unlock()
+	if f.onRetire != nil {
+		f.onRetire()
+	}
+	var out []string
+	for serial, cluster := range live {
+		if isSuperseded(serial) {
+			out = append(out, cluster)
+			f.mu.Lock()
+			delete(f.revoked, serial)
+			f.draining[serial] = cluster
 			f.mu.Unlock()
 		}
 	}
@@ -135,8 +166,31 @@ func TestRevokeCertClosesLiveSessions(t *testing.T) {
 		wantLog string
 	}{
 		{
-			name:       "a connected spoke is disconnected and recorded",
-			wire:       wireSessions(func(f *fakeSessions) { f.stage("prod-eu") }),
+			name: "the committed revocation is published before the spoke is disconnected",
+			wire: func(t *testing.T) (*harness, *fakeSessions) {
+				t.Helper()
+				sessions := newFakeSessions()
+				sessions.stage("prod-eu")
+				var h *harness
+				var published string
+				sessions.onClose = func() {
+					if published != serial {
+						t.Errorf("closed sessions before publishing revocation for %q", serial)
+					}
+				}
+				h = newHarness(t, func(o *Options) {
+					o.Sessions = sessions
+					o.OnCertRevoked = func(record RevokedCert) RevokedCert {
+						entries, err := h.store.ListRevokedCerts(t.Context())
+						if err != nil || len(entries) != 1 || entries[0] != record {
+							t.Errorf("published %+v before its revocation was stored: %v, %v", record, entries, err)
+						}
+						published = record.Serial
+						return record
+					}
+				})
+				return h, sessions
+			},
 			wantStatus: http.StatusNoContent,
 			wantCalls:  [][]string{{serial}},
 			wantEvents: 1,
@@ -174,7 +228,13 @@ func TestRevokeCertClosesLiveSessions(t *testing.T) {
 				t.Helper()
 				sessions := newFakeSessions()
 				sessions.stage("prod-eu")
-				h := newHarness(t, func(o *Options) { o.Sessions = sessions })
+				h := newHarness(t, func(o *Options) {
+					o.Sessions = sessions
+					o.OnCertRevoked = func(record RevokedCert) RevokedCert {
+						t.Errorf("published unstored revocation for %q", record.Serial)
+						return record
+					}
+				})
 				h.store.inject(t, func(f *fakeStore) { f.errRevokeCert = errors.New("state secret unwritable") })
 				return h, sessions
 			},
@@ -234,7 +294,7 @@ func TestNewRevocationEnforcer(t *testing.T) {
 	t.Parallel()
 
 	sessions := newFakeSessions()
-	always := func(string) bool { return true }
+	always := func(string) (RevokedCert, bool) { return RevokedCert{}, true }
 
 	tests := []struct {
 		name    string
@@ -244,22 +304,22 @@ func TestNewRevocationEnforcer(t *testing.T) {
 	}{
 		{
 			name:    "sessions are required",
-			opts:    RevocationEnforcerOptions{IsRevoked: always},
+			opts:    RevocationEnforcerOptions{Lookup: always},
 			wantErr: "Sessions is required",
 		},
 		{
 			name:    "a revocation predicate is required",
 			opts:    RevocationEnforcerOptions{Sessions: sessions},
-			wantErr: "IsRevoked is required",
+			wantErr: "Lookup is required",
 		},
 		{
 			name:    "a negative interval is a configuration mistake",
-			opts:    RevocationEnforcerOptions{Sessions: sessions, IsRevoked: always, Interval: -time.Second},
+			opts:    RevocationEnforcerOptions{Sessions: sessions, Lookup: always, Interval: -time.Second},
 			wantErr: "Interval is negative",
 		},
 		{
 			name: "defaults are applied",
-			opts: RevocationEnforcerOptions{Sessions: sessions, IsRevoked: always},
+			opts: RevocationEnforcerOptions{Sessions: sessions, Lookup: always},
 			check: func(t *testing.T, e *RevocationEnforcer) {
 				if e.interval != DefaultRevocationInterval {
 					t.Errorf("interval = %s, want %s", e.interval, DefaultRevocationInterval)
@@ -271,7 +331,7 @@ func TestNewRevocationEnforcer(t *testing.T) {
 		},
 		{
 			name: "an explicit interval is kept",
-			opts: RevocationEnforcerOptions{Sessions: sessions, IsRevoked: always, Interval: time.Minute},
+			opts: RevocationEnforcerOptions{Sessions: sessions, Lookup: always, Interval: time.Minute},
 			check: func(t *testing.T, e *RevocationEnforcer) {
 				if e.interval != time.Minute {
 					t.Errorf("interval = %s, want 1m", e.interval)
@@ -354,10 +414,10 @@ func TestRevocationEnforcerEnforce(t *testing.T) {
 			logs := &syncBuffer{}
 			metrics := newFakeMetrics()
 			e, err := NewRevocationEnforcer(RevocationEnforcerOptions{
-				Sessions:  sessions,
-				IsRevoked: func(s string) bool { return slicesContains(tt.revoked, s) },
-				Logger:    slog.New(slog.NewJSONHandler(logs, nil)),
-				Metrics:   metrics,
+				Sessions: sessions,
+				Lookup:   func(s string) (RevokedCert, bool) { return RevokedCert{}, slicesContains(tt.revoked, s) },
+				Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
+				Metrics:  metrics,
 			})
 			if err != nil {
 				t.Fatalf("NewRevocationEnforcer: %v", err)
@@ -390,6 +450,48 @@ func TestRevocationEnforcerEnforce(t *testing.T) {
 	}
 }
 
+func TestRevocationEnforcerEscalatesDuringDrain(t *testing.T) {
+	t.Parallel()
+	sessions := newFakeSessions()
+	sessions.hold("0a1b", "prod-eu")
+	sessions.hold("bb", "prod-us")
+	metrics := newFakeMetrics()
+	records := map[string]RevokedCert{
+		"0a1b": {Serial: "0a1b", Superseded: true},
+		"bb":   {Serial: "bb"},
+	}
+	e, err := NewRevocationEnforcer(RevocationEnforcerOptions{
+		Sessions: sessions, Metrics: metrics,
+		Lookup: func(serial string) (RevokedCert, bool) {
+			record, ok := records[serial]
+			return record, ok
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := e.Enforce(t.Context()); !slices.Equal(got, []string{"prod-eu", "prod-us"}) {
+		t.Fatalf("initial pass affected %v", got)
+	}
+	if got := sessions.draining["0a1b"]; got != "prod-eu" || len(sessions.draining) != 1 {
+		t.Fatalf("draining sessions = %v", sessions.draining)
+	}
+	if got := e.Enforce(t.Context()); len(got) != 0 {
+		t.Fatalf("unchanged pass affected %v", got)
+	}
+
+	records["0a1b"] = RevokedCert{Serial: "0a1b", Reason: "operator"}
+	if got := e.Enforce(t.Context()); !slices.Equal(got, []string{"prod-eu"}) || len(sessions.draining) != 0 {
+		t.Fatalf("escalation affected %v, still draining %v", got, sessions.draining)
+	}
+	if got := metrics.securityEvents(EventSessionRevoked); got != 2 {
+		t.Fatalf("hard revocation events = %d, want 2", got)
+	}
+	if got := metrics.securityEvents(EventSessionRetired); got != 1 {
+		t.Fatalf("retirement events = %d, want 1", got)
+	}
+}
+
 // TestRevocationEnforcerRun proves the loop actually runs and actually stops:
 // a replica that never polls never learns about a revocation performed
 // elsewhere, and one that never stops holds the process open at shutdown.
@@ -401,8 +503,8 @@ func TestRevocationEnforcerRun(t *testing.T) {
 	metrics := newFakeMetrics()
 	var refreshes atomic.Int64
 	e, err := NewRevocationEnforcer(RevocationEnforcerOptions{
-		Sessions:  sessions,
-		IsRevoked: func(s string) bool { return s == "0a1b" },
+		Sessions: sessions,
+		Lookup:   func(s string) (RevokedCert, bool) { return RevokedCert{}, s == "0a1b" },
 		// The refresh runs at the top of every sweep, so an idle replica's
 		// revocation list -- and the staleness gauge watching it -- stays
 		// current with no handshake ever consulting the predicate.

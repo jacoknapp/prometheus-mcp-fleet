@@ -63,6 +63,8 @@ const (
 	// CodeMalformedUpstream reports a response that was not the Prometheus API
 	// envelope.
 	CodeMalformedUpstream = "MALFORMED_UPSTREAM"
+	// CodeInventoryNotReady reports a local fleet inventory still missing required tunnels.
+	CodeInventoryNotReady = "INVENTORY_NOT_READY"
 	// CodeNoClustersMatched reports a fan-out selector that matched nothing.
 	CodeNoClustersMatched = "NO_CLUSTERS_MATCHED"
 	// CodeAllClustersFailed reports a fan-out in which every cluster failed.

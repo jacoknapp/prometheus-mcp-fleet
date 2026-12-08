@@ -52,6 +52,7 @@ func TestHubValidate(t *testing.T) {
 		{"mcp addr not host:port", func(c *Hub) { c.MCPAddr = "8080" }, "--mcp-addr"},
 		{"mcp addr bad port", func(c *Hub) { c.MCPAddr = ":notaport" }, "invalid port"},
 		{"mcp addr port out of range", func(c *Hub) { c.MCPAddr = ":70000" }, "invalid port"},
+		{"invalid expected cluster ID", func(c *Hub) { c.ExpectedClusters = []string{"west", "Not.A.Cluster"} }, "--expected-clusters"},
 		{"tunnel path relative", func(c *Hub) { c.TunnelPath = "tunnel" }, "--tunnel-path"},
 		{"tunnel path root", func(c *Hub) { c.TunnelPath = "/" }, "--tunnel-path"},
 		{"tunnel path empty", func(c *Hub) { c.TunnelPath = "" }, "--tunnel-path"},

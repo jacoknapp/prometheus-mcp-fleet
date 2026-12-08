@@ -4,20 +4,24 @@
 package spoke
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/jacoknapp/prometheus-mcp-fleet/internal/certproof"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/config"
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/kube"
 )
@@ -43,7 +47,7 @@ var (
 	spokeInCluster   = kube.InCluster
 )
 
-// Keys in the identity Secret and in the file backend.
+// Keys in the identity Secret and filenames in the legacy file backend.
 const (
 	keyClientKey  = "tls.key"
 	keyClientCert = "tls.crt"
@@ -64,18 +68,17 @@ type Identity struct {
 	KeyPEM, CertPEM []byte
 }
 
-// NeedsRenewal reports whether the certificate has passed the given fraction of
-// its lifetime. Renewing at half life with jitter keeps 100 spokes from
-// stampeding the hub in the same minute.
-func (id *Identity) NeedsRenewal(now time.Time, fraction float64) bool {
+// renewalAt caps the rotation schedule at one day. For short or clamped
+// lifetimes it retains the earlier midpoint to leave room for retries.
+func (id *Identity) renewalAt() time.Time {
 	if id == nil || id.Leaf == nil {
-		return true
+		return time.Time{}
 	}
 	total := id.Leaf.NotAfter.Sub(id.Leaf.NotBefore)
 	if total <= 0 {
-		return true
+		return time.Time{}
 	}
-	return now.After(id.Leaf.NotBefore.Add(time.Duration(float64(total) * fraction)))
+	return id.Leaf.NotBefore.Add(min(24*time.Hour, total/2))
 }
 
 // Expired reports whether the certificate is no longer valid.
@@ -177,6 +180,17 @@ func (s *secretIdentityStore) Save(ctx context.Context, key, cert, ca []byte) er
 		return fmt.Errorf("read identity secret: %w", err)
 	}
 
+	if current := existing.Data[keyClientCert]; !bytes.Equal(current, cert) {
+		// The resource version protects the update itself. Match the signed
+		// predecessor too, so a later reader cannot overwrite the winner of
+		// an earlier renewal with a second candidate from the same old leaf.
+		if prior := renewalPredecessor(cert); prior != "" && len(current) != 0 {
+			leaf := parseLeaf(current)
+			if leaf == nil || leaf.SerialNumber.Text(16) != prior {
+				return fmt.Errorf("renewal predecessor changed: %w", kube.ErrConflict)
+			}
+		}
+	}
 	existing.Data = data
 	if _, err := s.client.UpdateSecret(ctx, existing); err != nil {
 		return fmt.Errorf("update identity secret: %w", err)
@@ -184,30 +198,71 @@ func (s *secretIdentityStore) Save(ctx context.Context, key, cert, ca []byte) er
 	return nil
 }
 
+func renewalPredecessor(certPEM []byte) string {
+	serial, _, _ := certproof.RenewalPredecessor(parseLeaf(certPEM))
+	return serial
+}
+
+func parseLeaf(certPEM []byte) *x509.Certificate {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return nil
+	}
+	cert, _ := x509.ParseCertificate(block.Bytes)
+	return cert
+}
+
 // fileIdentityStore keeps the identity on local disk, for development and for
 // running outside Kubernetes.
 type fileIdentityStore struct{ dir string }
 
+const identityFile = "identity.json"
+
+type fileIdentityBundle struct {
+	Key  []byte `json:"tls.key"`
+	Cert []byte `json:"tls.crt"`
+	CA   []byte `json:"ca.crt"`
+}
+
+type identitySyncFile interface {
+	Sync() error
+	Close() error
+}
+
+type identityTempFile interface {
+	identitySyncFile
+	io.Writer
+	Name() string
+}
+
+// The filesystem boundaries let tests exercise failures before and after commit.
+var (
+	identityCreateTemp = func(dir, pattern string) (identityTempFile, error) { return os.CreateTemp(dir, pattern) }
+	identityRename     = os.Rename
+	identityOpenDir    = func(dir string) (identitySyncFile, error) { return os.Open(dir) }
+)
+
 // Describe names the directory the identity files live in.
 func (f *fileIdentityStore) Describe() string { return "files in " + f.dir }
 
-// Load reads the identity files, returning [ErrNoIdentity] when the key or the
-// certificate is missing.
+// Load prefers the atomically committed identity, falling back to legacy files
+// only until the first successful rename.
 func (f *fileIdentityStore) Load(context.Context) (key, cert, ca []byte, err error) {
-	read := func(name string) ([]byte, error) {
-		b, err := os.ReadFile(filepath.Join(f.dir, name))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return b, err
-	}
-	if key, err = read(keyClientKey); err != nil {
+	bundle, err := f.readBundle()
+	switch {
+	case err == nil:
+		return bundle.Key, bundle.Cert, bundle.CA, nil
+	case !errors.Is(err, os.ErrNotExist):
 		return nil, nil, nil, err
 	}
-	if cert, err = read(keyClientCert); err != nil {
+
+	if key, err = f.readLegacyFile(keyClientKey); err != nil {
 		return nil, nil, nil, err
 	}
-	if ca, err = read(keyCABundle); err != nil {
+	if cert, err = f.readLegacyFile(keyClientCert); err != nil {
+		return nil, nil, nil, err
+	}
+	if ca, err = f.readLegacyFile(keyCABundle); err != nil {
 		return nil, nil, nil, err
 	}
 	if len(key) == 0 || len(cert) == 0 {
@@ -216,27 +271,80 @@ func (f *fileIdentityStore) Load(context.Context) (key, cert, ca []byte, err err
 	return key, cert, ca, nil
 }
 
-// Save writes each file through a temporary name and renames it into place, so
-// a crash mid-write cannot leave a half file that looks loadable.
+func (f *fileIdentityStore) readBundle() (fileIdentityBundle, error) {
+	var bundle fileIdentityBundle
+	data, err := os.ReadFile(filepath.Join(f.dir, identityFile))
+	if err != nil {
+		return bundle, fmt.Errorf("read identity file: %w", err)
+	}
+	if err := json.Unmarshal(data, &bundle); err != nil {
+		return bundle, fmt.Errorf("decode identity file: %w", err)
+	}
+	if len(bundle.Key) == 0 || len(bundle.Cert) == 0 {
+		return bundle, errors.New("identity file is missing its key or certificate")
+	}
+	return bundle, nil
+}
+
+func (f *fileIdentityStore) readLegacyFile(name string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(f.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+// Save commits the key, certificate and CA as a single replacement.
 func (f *fileIdentityStore) Save(_ context.Context, key, cert, ca []byte) error {
+	if len(key) == 0 || len(cert) == 0 {
+		return errors.New("cannot save identity without its key and certificate")
+	}
 	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
-	for name, data := range map[string][]byte{
-		keyClientKey: key, keyClientCert: cert, keyCABundle: ca,
-	} {
-		if len(data) == 0 {
-			continue
+
+	if len(ca) == 0 {
+		// A hub may omit the CA; carry the previous trust forward into the
+		// same commit, including when migrating a legacy identity.
+		previous, err := f.readBundle()
+		if errors.Is(err, os.ErrNotExist) {
+			previous.CA, err = f.readLegacyFile(keyCABundle)
 		}
-		// Write and rename so a crash mid-write cannot leave a half file that
-		// looks loadable.
-		tmp := filepath.Join(f.dir, "."+name+".tmp")
-		if err := os.WriteFile(tmp, data, 0o600); err != nil {
-			return fmt.Errorf("write %s: %w", name, err)
+		if err != nil {
+			return fmt.Errorf("load previous identity CA: %w", err)
 		}
-		if err := os.Rename(tmp, filepath.Join(f.dir, name)); err != nil {
-			return fmt.Errorf("commit %s: %w", name, err)
-		}
+		ca = previous.CA
+	}
+
+	dir, err := identityOpenDir(f.dir)
+	if err != nil {
+		return fmt.Errorf("open identity directory: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	tmp, err := identityCreateTemp(f.dir, ".identity-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create identity temporary file: %w", err)
+	}
+	// CreateTemp uses mode 0600 and a unique name within the destination
+	// directory, allowing concurrent readers and independent atomic saves.
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := json.NewEncoder(tmp).Encode(fileIdentityBundle{Key: key, Cert: cert, CA: ca}); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write identity temporary file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync identity temporary file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close identity temporary file: %w", err)
+	}
+	if err := identityRename(tmp.Name(), filepath.Join(f.dir, identityFile)); err != nil {
+		return fmt.Errorf("commit identity file: %w", err)
+	}
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync identity directory: %w", err)
 	}
 	return nil
 }

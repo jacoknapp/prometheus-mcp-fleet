@@ -415,7 +415,7 @@ metrics:
       tunnelFlapping: true
       # -- `PrometheusMCPSpokePrometheusDown` — `promfleet_spoke_prom_up` is 0, so the local Prometheus is unreachable.
       prometheusDown: true
-      # -- `PrometheusMCPSpokeCertExpiringSoon` — `promfleet_spoke_client_cert_expiry_seconds` below `thresholds.certExpirySeconds`. Renewal happens at half life, so this firing means renewal is failing.
+      # -- `PrometheusMCPSpokeCertExpiringSoon` — `promfleet_spoke_client_cert_expiry_seconds` below `thresholds.certExpirySeconds`. Spokes renew daily, so this firing means renewal is failing.
       certExpiringSoon: true
       # -- `PrometheusMCPSpokePromErrorRatioHigh` — 5xx ratio from the local Prometheus above `thresholds.promErrorRatio`.
       promErrorRatioHigh: true
@@ -424,7 +424,7 @@ metrics:
     thresholds:
       # -- Tunnel reconnects in one hour above which `PrometheusMCPSpokeTunnelFlapping` fires.
       reconnectsPerHour: 12
-      # -- Seconds of remaining client certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against the hub's 14 day default TTL, which is well after the half-life renewal should have happened.
+      # -- Seconds of remaining client certificate validity below which `PrometheusMCPSpokeCertExpiringSoon` fires. 3 days against the hub's 7 day default TTL, well after the first scheduled renewal.
       certExpirySeconds: 259200
       # -- 5xx ratio from the local Prometheus above which `PrometheusMCPSpokePromErrorRatioHigh` fires.
       promErrorRatio: 0.10

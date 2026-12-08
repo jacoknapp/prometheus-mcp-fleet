@@ -4,6 +4,7 @@
 package spoke
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/x509"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,72 +23,27 @@ import (
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/kube"
 )
 
-// TestNeedsRenewalAtHalfLife pins the renewal point. Half life is not a round
-// number chosen for tidiness: it leaves a full half-lifetime of failed retries
-// before a spoke actually falls off the fleet.
-func TestNeedsRenewalAtHalfLife(t *testing.T) {
+// TestRenewalAt pins the daily cap and the midpoint fallback for short leaves.
+func TestRenewalAt(t *testing.T) {
 	t.Parallel()
 
 	issued := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
-	id := &Identity{Leaf: &x509.Certificate{
-		NotBefore: issued,
-		NotAfter:  issued.Add(14 * 24 * time.Hour),
-	}}
-
-	tests := []struct {
-		name string
-		now  time.Time
-		want bool
-	}{
-		{name: "just issued", now: issued.Add(time.Minute), want: false},
-		{name: "a minute before half life", now: issued.Add(7*24*time.Hour - time.Minute), want: false},
-		{name: "exactly at half life", now: issued.Add(7 * 24 * time.Hour), want: false},
-		{name: "a minute after half life", now: issued.Add(7*24*time.Hour + time.Minute), want: true},
-		{name: "past expiry", now: issued.Add(20 * 24 * time.Hour), want: true},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			if got := id.NeedsRenewal(tc.now, renewAtFraction); got != tc.want {
-				t.Errorf("NeedsRenewal(%s) = %v, want %v", tc.now, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestNeedsRenewalOnAnIdentityItCannotReasonAbout errs towards renewing.
-//
-// Every one of these means the spoke cannot work out when its certificate
-// expires. Answering "no renewal needed" would mean sitting there until the
-// certificate lapsed; answering "renew" costs one request.
-func TestNeedsRenewalOnAnIdentityItCannotReasonAbout(t *testing.T) {
-	t.Parallel()
-
-	now := time.Now()
-	tests := []struct {
+	for _, tc := range []struct {
 		name string
 		id   *Identity
+		want time.Time
 	}{
-		{name: "no identity at all", id: nil},
-		{name: "an identity with no parsed certificate", id: &Identity{}},
-		{
-			name: "a certificate with no lifetime",
-			id: &Identity{Leaf: &x509.Certificate{
-				NotBefore: now, NotAfter: now,
-			}},
-		},
-		{
-			name: "a certificate whose dates are inverted",
-			id: &Identity{Leaf: &x509.Certificate{
-				NotBefore: now, NotAfter: now.Add(-time.Hour),
-			}},
-		},
-	}
-	for _, tc := range tests {
+		{"week-long lease", &Identity{Leaf: &x509.Certificate{NotBefore: issued, NotAfter: issued.Add(7 * 24 * time.Hour)}}, issued.Add(24 * time.Hour)},
+		{"legacy two-week lease", &Identity{Leaf: &x509.Certificate{NotBefore: issued, NotAfter: issued.Add(14 * 24 * time.Hour)}}, issued.Add(24 * time.Hour)},
+		{"short lease", &Identity{Leaf: &x509.Certificate{NotBefore: issued, NotAfter: issued.Add(8 * time.Hour)}}, issued.Add(4 * time.Hour)},
+		{"missing identity", nil, time.Time{}},
+		{"missing leaf", &Identity{}, time.Time{}},
+		{"inverted validity", &Identity{Leaf: &x509.Certificate{NotBefore: issued, NotAfter: issued.Add(-time.Hour)}}, time.Time{}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if !tc.id.NeedsRenewal(now, renewAtFraction) {
-				t.Error("NeedsRenewal = false; an unreadable lifetime must renew, not wait")
+			if got := tc.id.renewalAt(); !got.Equal(tc.want) {
+				t.Fatalf("renewalAt = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -395,17 +352,14 @@ func TestFileStoreRoundTrip(t *testing.T) {
 	if string(key) != "key" || string(cert) != "cert" || string(ca) != "ca" {
 		t.Errorf("Load = (%s, %s, %s), want what was saved", key, cert, ca)
 	}
-	// Nothing may be left behind: a leftover .tls.key.tmp is a private key on
-	// disk under a name nothing cleans up.
-	entries, err := os.ReadDir(dir)
+	info, err := os.Stat(filepath.Join(dir, identityFile))
 	if err != nil {
-		t.Fatalf("read dir: %v", err)
+		t.Fatalf("stat stored identity: %v", err)
 	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".tmp") {
-			t.Errorf("Save left %s behind", e.Name())
-		}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Errorf("identity file permissions = %#o, want 0600", got)
 	}
+	assertNoIdentityTemp(t, dir)
 }
 
 // TestFileStoreSaveSkipsEmptyMaterial. A hub that returned no CA bundle must
@@ -426,7 +380,57 @@ func TestFileStoreSaveSkipsEmptyMaterial(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if string(ca) != "good-ca" {
-		t.Errorf("ca.crt = %q, want the previous bundle left intact", ca)
+		t.Errorf("stored CA = %q, want the previous bundle left intact", ca)
+	}
+}
+
+func TestFileStoreMigratesLegacyIdentity(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ca := newTestCA(t)
+	previous := ca.newIdentity(t, "cluster")
+	next := ca.newIdentity(t, "cluster")
+	writeLegacyFileIdentity(t, dir, previous)
+
+	store := &fileIdentityStore{dir: dir}
+	assertStoredFileIdentity(t, store, previous)
+	if _, err := os.Stat(filepath.Join(dir, identityFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy load changed the on-disk format: %v", err)
+	}
+	if err := store.Save(t.Context(), next.KeyPEM, next.CertPEM, nil); err != nil {
+		t.Fatalf("migrate legacy identity: %v", err)
+	}
+	assertStoredFileIdentity(t, &fileIdentityStore{dir: dir}, next)
+}
+
+func TestFileStoreRejectsDamagedCommittedIdentity(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{name: "corrupt", content: "broken JSON", wantErr: "decode identity file"},
+		{name: "incomplete", content: `{"tls.key":"a2V5"}`, wantErr: "missing its key or certificate"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeFile(t, dir, keyClientKey, "legacy-key")
+			writeFile(t, dir, keyClientCert, "legacy-cert")
+			writeFile(t, dir, identityFile, tc.content)
+
+			store := &fileIdentityStore{dir: dir}
+			_, _, _, err := store.Load(t.Context())
+			if errors.Is(err, ErrNoIdentity) {
+				t.Fatalf("damaged identity treated as absent: %v", err)
+			}
+			errContains(t, err, tc.wantErr)
+			errContains(t, store.Save(t.Context(), []byte("k"), []byte("c"), nil), tc.wantErr)
+		})
 	}
 }
 
@@ -438,13 +442,13 @@ func TestFileStoreSurfacesFilesystemFailures(t *testing.T) {
 
 	t.Run("loading", func(t *testing.T) {
 		t.Parallel()
-		for _, unreadable := range []string{keyClientKey, keyClientCert, keyCABundle} {
+		for _, unreadable := range []string{identityFile, keyClientKey, keyClientCert, keyCABundle} {
 			t.Run(unreadable, func(t *testing.T) {
 				t.Parallel()
 				dir := t.TempDir()
 				// Everything before the unreadable entry has to be present, or
 				// Load stops early for a different reason.
-				for _, name := range []string{keyClientKey, keyClientCert, keyCABundle} {
+				for _, name := range []string{keyClientKey, keyClientCert, keyCABundle, identityFile} {
 					if name == unreadable {
 						mkdir(t, dir, name)
 						break
@@ -460,6 +464,12 @@ func TestFileStoreSurfacesFilesystemFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("saving without a key", func(t *testing.T) {
+		t.Parallel()
+		store := &fileIdentityStore{dir: t.TempDir()}
+		errContains(t, store.Save(t.Context(), nil, []byte("c"), []byte("a")), "without its key")
+	})
+
 	t.Run("creating the data directory", func(t *testing.T) {
 		t.Parallel()
 		base := t.TempDir()
@@ -468,29 +478,179 @@ func TestFileStoreSurfacesFilesystemFailures(t *testing.T) {
 		errContains(t, store.Save(t.Context(), []byte("k"), []byte("c"), []byte("a")), "create data dir")
 	})
 
-	t.Run("writing the temporary file", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		for _, name := range []string{keyClientKey, keyClientCert, keyCABundle} {
-			mkdir(t, dir, "."+name+".tmp")
-		}
-		store := &fileIdentityStore{dir: dir}
-		errContains(t, store.Save(t.Context(), []byte("k"), []byte("c"), []byte("a")), "write ")
-	})
-
 	t.Run("committing the rename", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		// A non-empty directory under the final name: the temporary write
-		// succeeds and only the rename fails, which is the half-written case
-		// the rename exists to prevent.
-		for _, name := range []string{keyClientKey, keyClientCert, keyCABundle} {
-			occupied := mkdir(t, dir, name)
-			writeFile(t, occupied, "occupant", "x")
-		}
+		// A directory at the target lets the write succeed before the rename fails.
+		mkdir(t, dir, identityFile)
 		store := &fileIdentityStore{dir: dir}
-		errContains(t, store.Save(t.Context(), []byte("k"), []byte("c"), []byte("a")), "commit ")
+		errContains(t, store.Save(t.Context(), []byte("k"), []byte("c"), []byte("a")), "commit identity file")
+		assertNoIdentityTemp(t, dir)
 	})
+}
+
+// Failures before rename leave the previous identity usable after restart.
+// A directory fsync failure is reported even though the complete replacement
+// is already visible to a reader.
+func TestFileStoreSaveFailureKeepsACompleteIdentity(t *testing.T) {
+	boom := errors.New("injected filesystem failure")
+	previous := newTestCA(t).newIdentity(t, "cluster")
+	next := newTestCA(t).newIdentity(t, "cluster")
+	openDir, createTemp, rename := identityOpenDir, identityCreateTemp, identityRename
+	for _, stage := range []string{"open directory", "create", "write", "sync", "close", "rename", "rename during migration", "sync directory"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			store := &fileIdentityStore{dir: dir}
+			if stage == "rename during migration" {
+				writeLegacyFileIdentity(t, dir, previous)
+			} else if err := store.Save(t.Context(), previous.KeyPEM, previous.CertPEM, previous.CABundle); err != nil {
+				t.Fatalf("save initial identity: %v", err)
+			}
+			t.Cleanup(func() {
+				identityOpenDir, identityCreateTemp, identityRename = openDir, createTemp, rename
+			})
+			want := previous
+			switch stage {
+			case "open directory":
+				identityOpenDir = func(string) (identitySyncFile, error) { return nil, boom }
+			case "create":
+				identityCreateTemp = func(string, string) (identityTempFile, error) { return nil, boom }
+			case "rename", "rename during migration":
+				identityRename = func(string, string) error { return boom }
+			case "sync directory":
+				identityOpenDir = func(dir string) (identitySyncFile, error) {
+					file, err := os.Open(dir)
+					return &faultIdentityFile{File: file, fail: "sync", err: boom}, err
+				}
+				want = next
+			default:
+				identityCreateTemp = func(dir, pattern string) (identityTempFile, error) {
+					file, err := os.CreateTemp(dir, pattern)
+					return &faultIdentityFile{File: file, fail: stage, err: boom}, err
+				}
+			}
+
+			if err := store.Save(t.Context(), next.KeyPEM, next.CertPEM, next.CABundle); !errors.Is(err, boom) {
+				t.Fatalf("Save = %v, want wrapped injected error", err)
+			}
+			assertNoIdentityTemp(t, dir)
+			assertStoredFileIdentity(t, &fileIdentityStore{dir: dir}, want)
+
+			identityOpenDir, identityCreateTemp, identityRename = openDir, createTemp, rename
+			if err := store.Save(t.Context(), next.KeyPEM, next.CertPEM, next.CABundle); err != nil {
+				t.Fatalf("retry save: %v", err)
+			}
+			assertStoredFileIdentity(t, &fileIdentityStore{dir: dir}, next)
+		})
+	}
+}
+
+func TestFileStoreConcurrentReplacements(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	first := newTestCA(t).newIdentity(t, "cluster")
+	second := newTestCA(t).newIdentity(t, "cluster")
+	before := &fileIdentityStore{dir: dir}
+	if err := before.Save(t.Context(), first.KeyPEM, first.CertPEM, first.CABundle); err != nil {
+		t.Fatalf("save initial identity: %v", err)
+	}
+
+	var writers sync.WaitGroup
+	for _, id := range []*Identity{first, second} {
+		writers.Go(func() {
+			store := &fileIdentityStore{dir: dir}
+			for range 12 {
+				if err := store.Save(t.Context(), id.KeyPEM, id.CertPEM, id.CABundle); err != nil {
+					t.Errorf("replace identity: %v", err)
+					return
+				}
+			}
+		})
+	}
+	for range 24 {
+		key, cert, ca, err := before.Load(t.Context())
+		if err != nil {
+			t.Errorf("concurrent load: %v", err)
+			break
+		}
+		if !matchesFileIdentity(key, cert, ca, first) && !matchesFileIdentity(key, cert, ca, second) {
+			t.Error("read a mix of concurrently saved identities")
+			break
+		}
+	}
+	writers.Wait()
+	assertNoIdentityTemp(t, dir)
+}
+
+type faultIdentityFile struct {
+	*os.File
+	fail string
+	err  error
+}
+
+func (f *faultIdentityFile) Write(p []byte) (int, error) {
+	if f.fail == "write" {
+		n, err := f.File.Write(p[:len(p)/2])
+		if err != nil {
+			return n, err
+		}
+		return n, f.err
+	}
+	return f.File.Write(p)
+}
+
+func (f *faultIdentityFile) Sync() error {
+	if f.fail == "sync" {
+		return f.err
+	}
+	return f.File.Sync()
+}
+
+func (f *faultIdentityFile) Close() error {
+	err := f.File.Close()
+	if f.fail == "close" {
+		return f.err
+	}
+	return err
+}
+
+func assertStoredFileIdentity(t *testing.T, store *fileIdentityStore, want *Identity) {
+	t.Helper()
+	key, cert, ca, err := store.Load(t.Context())
+	if err != nil {
+		t.Fatalf("load identity: %v", err)
+	}
+	if !matchesFileIdentity(key, cert, ca, want) {
+		t.Fatal("stored key, certificate or CA does not match the expected identity")
+	}
+	if _, err := loadIdentity(key, cert, ca); err != nil {
+		t.Fatalf("stored key and certificate do not form a usable identity: %v", err)
+	}
+}
+
+func writeLegacyFileIdentity(t *testing.T, dir string, id *Identity) {
+	t.Helper()
+	writeFile(t, dir, keyClientKey, string(id.KeyPEM))
+	writeFile(t, dir, keyClientCert, string(id.CertPEM))
+	writeFile(t, dir, keyCABundle, string(id.CABundle))
+}
+
+func matchesFileIdentity(key, cert, ca []byte, want *Identity) bool {
+	return bytes.Equal(key, want.KeyPEM) && bytes.Equal(cert, want.CertPEM) && bytes.Equal(ca, want.CABundle)
+}
+
+func assertNoIdentityTemp(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read identity directory: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Errorf("Save left %s behind", entry.Name())
+		}
+	}
 }
 
 // TestMemoryStoreLosesTheIdentityOnRestart pins the documented trade-off of

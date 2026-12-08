@@ -40,6 +40,9 @@ data:
     NetworkPolicy and the render-time guard in `prometheus-mcp-hub.validate`.
   */}}
   PMF_ADMIN_ADDR: {{ printf ":%d" (int .Values.ports.admin) | quote }}
+  {{- with .Values.config.expectedClusters }}
+  PMF_EXPECTED_CLUSTERS: {{ join "," . | quote }}
+  {{- end }}
   PMF_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   PMF_LOG_FORMAT: {{ .Values.config.logFormat | quote }}
   {{/*

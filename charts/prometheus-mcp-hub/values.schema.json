@@ -70,7 +70,7 @@
       }
     },
     "replicaCount": {
-      "description": "Number of hub replicas. A spoke tunnel is pinned to one replica and there is deliberately no hub-to-hub forwarding, so above 1 every replica must be individually routable and every spoke must list all of them.",
+      "description": "Number of hub replicas. Spokes connect to each replica through peer discovery or explicit per-replica endpoints.",
       "type": "integer",
       "minimum": 0
     },
@@ -450,8 +450,17 @@
           "description": "PMF_AGENT_KEY_TTL.",
           "type": "string"
         },
+        "expectedClusters": {
+          "description": "Required local cluster IDs for selector or untargeted fan-out queries.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+          }
+        },
         "maxSpokes": {
-          "description": "PMF_MAX_SPOKES. Optional cap on concurrent spoke sessions per hub replica. 0 means no limit.",
+          "description": "PMF_MAX_SPOKES. Cap on concurrent spoke sessions per hub replica, with one temporary allowance for a verified renewal. 0 means unlimited.",
           "type": "integer",
           "minimum": 0
         },

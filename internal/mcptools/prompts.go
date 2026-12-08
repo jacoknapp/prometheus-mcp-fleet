@@ -262,7 +262,8 @@ func (t *Tools) compareClusters(
    "37 of 42 clusters" — and name the clusters in perCluster.failed and
    perCluster.timedOut. A minimum computed over 37 of 42 clusters is not the
    fleet minimum and reporting it as one is the specific failure this prompt
-   exists to prevent.
+   exists to prevent. When coverage.basis is localRegistry, other replicas may
+   see additional clusters. Use the expected cluster IDs for a fleet-wide claim.
 4. Rank the clusters. Report the spread, the median, and any cluster more than
    two standard deviations from the mean. With fewer than five clusters, say the
    spread is not meaningful rather than computing a sigma from four points.

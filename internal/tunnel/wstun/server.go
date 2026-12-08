@@ -61,8 +61,9 @@ type ServerConfig struct {
 	// Logger receives connection lifecycle events. Defaults to slog.Default().
 	Logger *slog.Logger
 	// MaxSessions caps concurrently attached spokes. Zero means unlimited. The
-	// cap is applied before the WebSocket upgrade, so a spoke over the limit
-	// gets a 503 it can act on rather than a connection that dies later.
+	// normal cap is applied before the WebSocket upgrade. A verified renewal
+	// replacing its live predecessor may occupy one extra slot for this hub
+	// until the old connection drains. Further overlaps retry.
 	MaxSessions int
 	// Replicas reports how many hub replicas are currently running, for the
 	// ServerHello. It is a func because replicas come and go under a rolling
@@ -95,10 +96,11 @@ type ServerConfig struct {
 //
 // It is safe for concurrent use.
 type Server struct {
-	cfg  ServerConfig
-	log  *slog.Logger
-	hsTO time.Duration
-	rand io.Reader
+	cfg         ServerConfig
+	log         *slog.Logger
+	hsTO        time.Duration
+	rand        io.Reader
+	expiryTimer func(time.Time, func()) *time.Timer
 
 	src *connSource
 	lis tunnel.Listener
@@ -106,6 +108,10 @@ type Server struct {
 	// sessions counts peers that authenticated and whose handler is still
 	// running, which is exactly the set of live tunnels.
 	sessions atomic.Int64
+	// slots counts live connections per authenticated cluster/instance/serial
+	// when a cap is configured. mu serializes admission with release.
+	mu    sync.Mutex
+	slots map[sessionKey]int
 	// pending is a counting semaphore over unauthenticated handshakes.
 	pending chan struct{}
 }
@@ -153,13 +159,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	cfg.Path = path
 	return &Server{
-		cfg:     cfg,
-		log:     log,
-		hsTO:    hsTO,
-		rand:    rand.Reader,
-		src:     src,
-		lis:     lis,
-		pending: make(chan struct{}, pendingN),
+		cfg:         cfg,
+		log:         log,
+		hsTO:        hsTO,
+		rand:        rand.Reader,
+		expiryTimer: certificateExpiryTimer,
+		src:         src,
+		lis:         lis,
+		pending:     make(chan struct{}, pendingN),
 	}, nil
 }
 
@@ -179,7 +186,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Refuse before upgrading. A cap enforced after the upgrade has already
 	// paid for the goroutine, the buffers and the handshake it was meant to
 	// prevent, and it cannot tell the peer why.
-	if s.atSessionLimit() {
+	if s.atSessionLimit(r.Header.Get(renewalHeader) == "1") {
 		s.log.WarnContext(r.Context(), "tunnel upgrade refused: session limit reached",
 			slog.String("remote", remote),
 			slog.Int("max_sessions", s.cfg.MaxSessions))
@@ -244,16 +251,22 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Now that the peer has proved who it is, take the slot for real. The
 	// pre-upgrade check above is a cheap early answer; this is the atomic one.
-	if !s.reserveSession() {
+	if !s.reserveSession(id) {
 		s.log.WarnContext(connCtx, "tunnel rejected: session limit reached",
 			slog.String("remote", remote), slog.String("cluster", id.ClusterID))
 		_ = writeMessage(conn, serverAccept{Accepted: false, Reason: ErrTooManySessions.Error()})
 		_ = conn.Close()
 		return
 	}
-	defer s.sessions.Add(-1)
+	defer s.releaseSession(id)
 
-	if err := writeMessage(conn, serverAccept{Accepted: true, ClusterID: id.ClusterID}); err != nil {
+	// End the physical tunnel at the leaf's absolute expiry, including during
+	// registry admission or an in-flight drain. gRPC may reset socket
+	// deadlines during setup, so the lifetime is owned by the WebSocket.
+	expiry := s.expiryTimer(id.CertNotAfter, func() { _ = ws.CloseNow() })
+	defer expiry.Stop()
+
+	if err := writeMessage(conn, serverAccept{Accepted: true, ClusterID: id.ClusterID, RegistrationAck: true}); err != nil {
 		s.log.WarnContext(connCtx, "tunnel accept could not be sent",
 			slog.String("remote", remote), slog.String("cluster", id.ClusterID), slog.Any("err", err))
 		_ = conn.Close()
@@ -277,6 +290,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Hold the handler open for the life of the session: returning would end
 	// the request, and with it the connection the tunnel is running on.
 	<-done
+}
+
+func certificateExpiryTimer(notAfter time.Time, expire func()) *time.Timer {
+	return time.AfterFunc(time.Until(notAfter), expire)
 }
 
 // authenticate runs the hub half of the handshake and returns the identity the
@@ -379,31 +396,56 @@ func (s *Server) authenticate(conn net.Conn, remote string) (tunnel.Identity, er
 	// Audit only. It comes from a header an ingress sets, so it is never an
 	// input to any decision above.
 	id.RemoteAddr = remote
+	id.RegistrationAck = auth.RegistrationAck
+	id.PredecessorSerial, _, _ = certproof.RenewalPredecessor(leaf)
 	return id, nil
 }
 
-// atSessionLimit reports whether the hub is already full. It is an advisory
-// read: reserveSession makes the decision that counts.
-func (s *Server) atSessionLimit() bool {
-	return s.cfg.MaxSessions > 0 && s.sessions.Load() >= int64(s.cfg.MaxSessions)
+type sessionKey struct {
+	cluster, instance, serial string
 }
 
-// reserveSession claims a session slot, or reports that the hub is full.
-func (s *Server) reserveSession() bool {
+// atSessionLimit is a cheap check before the upgrade. A hint grants only a
+// chance to prove succession and still consumes a bounded handshake slot.
+func (s *Server) atSessionLimit(renewal bool) bool {
+	limit, n := int64(s.cfg.MaxSessions), s.sessions.Load()
+	return limit > 0 && (n > limit || (n == limit && !renewal))
+}
+
+// reserveSession allows one concurrent handoff beyond the hub-wide limit.
+func (s *Server) reserveSession(id tunnel.Identity) bool {
 	if s.cfg.MaxSessions <= 0 {
 		s.sessions.Add(1)
 		return true
 	}
-	limit := int64(s.cfg.MaxSessions)
-	for {
-		n := s.sessions.Load()
-		if n >= limit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := sessionKey{id.ClusterID, id.InstanceID, id.CertSerial}
+	if n, limit := s.sessions.Load(), int64(s.cfg.MaxSessions); n >= limit {
+		previous := sessionKey{id.ClusterID, id.InstanceID, id.PredecessorSerial}
+		if n > limit || id.PredecessorSerial == "" || s.slots[previous] == 0 || s.slots[key] != 0 {
 			return false
 		}
-		if s.sessions.CompareAndSwap(n, n+1) {
-			return true
+	}
+	if s.slots == nil {
+		s.slots = make(map[sessionKey]int)
+	}
+	s.slots[key]++
+	s.sessions.Add(1)
+	return true
+}
+
+func (s *Server) releaseSession(id tunnel.Identity) {
+	if s.cfg.MaxSessions > 0 {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		key := sessionKey{id.ClusterID, id.InstanceID, id.CertSerial}
+		s.slots[key]--
+		if s.slots[key] == 0 {
+			delete(s.slots, key)
 		}
 	}
+	s.sessions.Add(-1)
 }
 
 // rejectionReason renders a refusal the spoke can act on without describing the

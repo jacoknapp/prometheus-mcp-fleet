@@ -189,19 +189,18 @@ type Hub struct {
 	// the same hostname until it has seen them all. Empty disables discovery,
 	// and a spoke keeps one tunnel per configured endpoint.
 	PeerDiscoveryDomain string
+	// ExpectedClusters lists IDs that must have a local tunnel before this hub
+	// may select fan-out targets from its inventory. Empty disables the check.
+	ExpectedClusters []string
 
 	// SpokeCertTTL is the lifetime of an issued spoke client certificate.
 	SpokeCertTTL time.Duration
 	// RenewGrace is how long after a spoke certificate expires the hub will
 	// still renew it, given proof the spoke still holds the private key.
 	//
-	// A spoke renews at half its certificate's life, so an expired certificate
-	// means the cluster was unreachable for half a lifetime. Without a grace
-	// period that spoke is locked out for good: /renew refuses the expired
-	// certificate and its enrollment token was single-use and burned at
-	// install. Re-enrolling by hand is not a step that exists in a GitOps
-	// rollout, so the default is generous. Zero disables the grace entirely and
-	// restores strict expiry.
+	// A spoke may be nearly one day into its certificate lifetime when it
+	// goes offline. The renewal-only grace makes a week away recoverable
+	// even if the leaf expires near the end. Zero requires a live leaf.
 	RenewGrace time.Duration
 	// EnrollmentTokenTTL bounds how long a single-use enrollment token lives.
 	EnrollmentTokenTTL time.Duration
@@ -326,9 +325,11 @@ func LoadHub(args []string, getenv func(string) string) (*Hub, error) {
 	l.str(&c.PeerDiscoveryDomain, "peer-discovery-domain", "",
 		"headless Service FQDN resolving to one address per hub replica; enables multi-replica HA behind one hostname")
 
-	l.duration(&c.SpokeCertTTL, "spoke-cert-ttl", 336*time.Hour, "lifetime of an issued spoke client certificate")
+	l.list(&c.ExpectedClusters, "expected-clusters", nil,
+		"comma-separated cluster IDs required locally for selector and untargeted fan-out queries")
+	l.duration(&c.SpokeCertTTL, "spoke-cert-ttl", 168*time.Hour, "lifetime of an issued spoke client certificate")
 	l.duration(&c.EnrollmentTokenTTL, "enrollment-token-ttl", 15*time.Minute, "lifetime of a single-use enrollment token")
-	l.duration(&c.RenewGrace, "renew-grace", 30*24*time.Hour,
+	l.duration(&c.RenewGrace, "renew-grace", 24*time.Hour,
 		"how long after expiry a spoke certificate may still be renewed; 0 to require an unexpired certificate")
 	l.duration(&c.AgentKeyTTL, "agent-key-ttl", 2160*time.Hour, "default and maximum lifetime of a minted agent key (90d)")
 	l.duration(&c.AdminKeyTTL, "admin-key-ttl", 2160*time.Hour, "default and maximum lifetime of a minted admin key, including the bootstrap key (90d)")
@@ -393,6 +394,11 @@ func (c *Hub) Validate() error {
 
 	add(checkAddr("mcp-addr", c.MCPAddr))
 	add(checkPath("tunnel-path", c.TunnelPath))
+	for _, id := range c.ExpectedClusters {
+		if !clusterIDRE.MatchString(id) {
+			add(problem("expected-clusters", "%q must match %s", id, clusterIDRE))
+		}
+	}
 	add(checkAddr("admin-addr", c.AdminAddr))
 
 	add(checkEnum("log-level", c.LogLevel, logLevels))
@@ -486,6 +492,7 @@ func (c *Hub) LogValue() slog.Value {
 		slog.Duration("admin_key_ttl", c.AdminKeyTTL),
 		slog.Duration("state_retention", c.StateRetention),
 		slog.Duration("state_prune_interval", c.StatePruneInterval),
+		slog.Int("expected_clusters", len(c.ExpectedClusters)),
 		slog.Int("max_spokes", c.MaxSpokes),
 		slog.Duration("query_timeout", c.QueryTimeout),
 		slog.Duration("range_query_timeout", c.RangeQueryTimeout),

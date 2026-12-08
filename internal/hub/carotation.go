@@ -569,9 +569,9 @@ func (r *caRotator) rotationDue(st caRotationState) (string, bool) {
 
 // planPublishing decides whether the successor may start signing.
 //
-// The gate is one full spoke-certificate lifetime. Spokes renew at half their
-// certificate's life, so a lifetime is twice what convergence needs and every
-// healthy spoke has renewed onto the two-root bundle at least once by then.
+// The gate is one full spoke-certificate lifetime. Spokes renew daily or at
+// half their certificate's life, whichever comes first, so each healthy spoke
+// can renew onto the two-root bundle before the gate opens.
 // The tighter requirement it also satisfies is the one that would otherwise
 // break a multi-replica hub: every replica polls this Secret, so a lifetime is
 // many thousand poll intervals, and no replica can still be ignorant of the

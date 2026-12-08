@@ -227,11 +227,13 @@ func (p *Proxy) Do(ctx context.Context, principal *fleet.Principal, call Call) (
 		return nil, err
 	}
 
-	sess, err := p.session(call.ClusterID)
+	sess, release, err := p.session(call.ClusterID)
 	if err != nil {
 		p.observe(call, start, codeFor(err))
 		return nil, err
 	}
+
+	defer release()
 
 	limits := limitsOf(principal)
 	timeout := p.effectiveTimeout(limits, call.Timeout)
@@ -378,13 +380,13 @@ func (p *Proxy) authorizeAndBuild(
 
 // session resolves the live tunnel, converting the registry's not-connected
 // error into one that carries the last contact time.
-func (p *Proxy) session(clusterID string) (tunnel.Session, error) {
-	sess, err := p.reg.Session(clusterID)
+func (p *Proxy) session(clusterID string) (tunnel.Session, func(), error) {
+	sess, release, err := p.reg.AcquireSession(clusterID)
 	if err == nil {
-		return sess, nil
+		return sess, release, nil
 	}
 	if errors.Is(err, registry.ErrUnknownCluster) {
-		return nil, unknownCluster(clusterID)
+		return nil, nil, unknownCluster(clusterID)
 	}
 	nc := &NotConnectedError{ClusterID: clusterID}
 	if c, ok := p.reg.Cluster(clusterID); ok {
@@ -393,7 +395,7 @@ func (p *Proxy) session(clusterID string) (tunnel.Session, error) {
 			nc.Since = p.now().Sub(c.LastSeen)
 		}
 	}
-	return nil, nc
+	return nil, nil, nc
 }
 
 // unknownCluster reports a cluster the registry holds no entry for.

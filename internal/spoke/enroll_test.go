@@ -593,3 +593,36 @@ func TestEnrollRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestHubIdentityRequestsRefuseRedirects(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"/enroll", "/renew/challenge", "/renew"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != path {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.Header().Set("Location", "/another-path")
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(srv.Close)
+			e := &enroller{apiURL: srv.URL, logger: quiet(), userAgent: "pmf-spoke/test"}
+			client, err := e.httpClient()
+			if err != nil {
+				t.Fatalf("build hub client: %v", err)
+			}
+			if path == "/renew/challenge" {
+				_, err = e.challenge(t.Context(), client)
+			} else {
+				_, err = e.post(t.Context(), client, path, "", struct{}{})
+			}
+			if !errors.Is(err, ErrEnrollRejected) || !strings.Contains(err.Error(), "307") {
+				t.Fatalf("%s returned %v, want a 307 rejection", path, err)
+			}
+		})
+	}
+}

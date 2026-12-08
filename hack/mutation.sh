@@ -26,6 +26,8 @@ set -euo pipefail
 GREMLINS_VERSION="${GREMLINS_VERSION:-v0.6.0}"
 WORKERS="${MUTATION_WORKERS:-4}"
 BASELINE="${MUTATION_BASELINE:-hack/mutation-baseline.txt}"
+SHARD="${MUTATION_SHARD:-0}"
+SHARDS="${MUTATION_SHARDS:-1}"
 
 # Mutants are untrusted programs. A broken mutant can bypass Go's test timeout
 # while allocating indefinitely, and parallel `go test` builds otherwise each
@@ -71,29 +73,12 @@ MEMORY_MAX="${MUTATION_MEMORY_MAX:-8G}"
 # the disk, which fails as "no space left on device" in the middle of a run and
 # reports a package as scoreless rather than as broken. Give the run its own
 # cache in a scratch directory and delete it afterwards, so the cost is bounded
-# per sweep and the developer's real build cache is left alone.
-cachedir="$(mktemp -d)"
-export GOCACHE="${cachedir}"
-
-# Gremlins copies the whole module into /tmp/gremlins-<n> per run and does not
-# always clean up after itself -- an interrupted sweep leaves the copy behind,
-# and they accumulated to over a gigabyte here. Sweep away any that no running
-# process owns before starting, so a killed run cannot silently fill the disk
-# for the next one.
-# Guarded on fuser existing: without it `! fuser ...` succeeds for every
-# directory, including ones a concurrent run is using, and the cleanup would
-# delete live state instead of stale state. No fuser, no sweep.
-if command -v fuser >/dev/null 2>&1; then
-	for stale in /tmp/gremlins-*; do
-		[[ -d "${stale}" ]] || continue
-		# Never fatal: this runs under `set -e`, and rm can legitimately fail on
-		# a directory another process is still writing into. Failing to tidy up
-		# is not a reason to abandon the sweep -- it aborted a full run once.
-		if ! fuser -s "${stale}" 2>/dev/null; then
-			rm -rf "${stale}" 2>/dev/null || true
-		fi
-	done
-fi
+# per sweep and the developer's real build cache is left alone. Keep Gremlins'
+# working copies under the same directory so concurrent sweeps own their files.
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/pmf-mutation.XXXXXXXX")"
+trap 'rm -rf -- "${scratch}"' EXIT
+export GOCACHE="${scratch}/build-cache" TMPDIR="${scratch}/tmp"
+mkdir "${TMPDIR}"
 
 # systemd-run is how we get a cgroup without being root-only or writing to
 # /sys/fs/cgroup by hand. Where it is unavailable the run still works; it is
@@ -116,11 +101,9 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 
 # Resolve the tool once so that N package runs do not each re-link it.
-tooldir="$(mktemp -d)"
-trap 'rm -rf "${tooldir}" "${cachedir}"' EXIT
 echo "==> building gremlins ${GREMLINS_VERSION}"
-GOBIN="${tooldir}" go install "github.com/go-gremlins/gremlins/cmd/gremlins@${GREMLINS_VERSION}"
-gremlins="${tooldir}/gremlins"
+GOBIN="${scratch}/bin" go install "github.com/go-gremlins/gremlins/cmd/gremlins@${GREMLINS_VERSION}"
+gremlins="${scratch}/bin/gremlins"
 
 declare -A baseline=()
 while read -r pkg want _rest; do
@@ -142,17 +125,45 @@ done <"${BASELINE}"
 if [[ $# -gt 0 ]]; then
 	packages=("$@")
 else
-	mapfile -t packages < <(
-		go list ./... |
-			grep -v '/internal/gen/' |
-			grep -v '/internal/store/storetest' |
-			grep -v '/internal/tunnel/tunneltest' |
-			grep -v '/test/'
-	)
+	if [[ ! "${SHARD}" =~ ^(0|[1-9][0-9]*)$ || ! "${SHARDS}" =~ ^[1-9][0-9]*$ ]] ||
+		(( SHARD >= SHARDS )); then
+		echo "mutation: shard index must be between 0 and MUTATION_SHARDS - 1" >&2
+		exit 1
+	fi
+	listed="$(go list -f '{{.ImportPath}}{{range .GoFiles}}{{printf "\t%s/%s" $.Dir .}}{{end}}{{range .CgoFiles}}{{printf "\t%s/%s" $.Dir .}}{{end}}' ./...)"
+	packages=()
+	weights=()
+	while IFS=$'\t' read -r -a fields; do
+		pkg="${fields[0]}"
+		case "${pkg}" in
+			*/internal/gen/*|*/internal/store/storetest|*/internal/tunnel/tunneltest|*/test/*) continue ;;
+		esac
+		packages+=("${pkg}")
+		if (( SHARDS > 1 )); then
+			bytes=1
+			if (( ${#fields[@]} > 1 )); then
+				bytes="$(wc -c -- "${fields[@]:1}" | awk 'END { print $1 }')"
+			fi
+			weights+=("${bytes} ${pkg}")
+		fi
+	done <<< "${listed}"
+	if (( SHARDS > 1 )); then
+		# Source size approximates mutation cost. Place each package, largest
+		# first, on the least-loaded shard. Break ties by package and shard ID.
+		assigned="$(printf '%s\n' "${weights[@]}" | LC_ALL=C sort -k1,1nr -k2,2 |
+			awk -v shard="${SHARD}" -v shards="${SHARDS}" 'NF == 2 {
+				best = 0
+				for (i = 1; i < shards; i++)
+					if (load[i] < load[best]) best = i
+				load[best] += $1
+				if (best == shard) print $2
+			}')"
+		packages=()
+		if [[ -n "${assigned}" ]]; then
+			mapfile -t packages <<< "${assigned}"
+		fi
+	fi
 fi
-
-outdir="$(mktemp -d)"
-trap 'rm -rf "${tooldir}" "${outdir}" "${cachedir}"' EXIT
 
 fail=0
 results=()
@@ -162,10 +173,11 @@ for pkg in "${packages[@]}"; do
 	# fully qualified module path, so both spellings hit the same baseline key.
 	short="${short#./}"
 	# A package with no test files has nothing to run a mutant against.
-	if ! go list -f '{{if or .TestGoFiles .XTestGoFiles}}y{{end}}' "${pkg}" | grep -q y; then
+	has_tests="$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}y{{end}}' -- "${pkg}")"
+	if [[ -z "${has_tests}" ]]; then
 		continue
 	fi
-	log="${outdir}/$(echo "${short}" | tr / _).log"
+	log="${scratch}/$(echo "${short}" | tr / _).log"
 	echo "==> ${short}"
 	(
 		ulimit -v "${MUTATION_VMEM_KIB}"
@@ -183,7 +195,7 @@ for pkg in "${packages[@]}"; do
 
 	if [[ -z "${got}" ]]; then
 		echo "    gremlins produced no score; last lines:" >&2
-		tail -5 "${log}" >&2
+		tail -80 "${log}" >&2
 		fail=1
 		results+=("${short}|ERROR|-|-|-")
 		continue

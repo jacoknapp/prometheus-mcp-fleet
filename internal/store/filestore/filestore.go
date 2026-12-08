@@ -285,12 +285,12 @@ func (s *Store) ReplaceKey(ctx context.Context, fresh *fleet.Key, oldKID, reason
 }
 
 // Prune implements store.Store.
-func (s *Store) Prune(ctx context.Context, retain time.Duration) (store.PruneResult, error) {
+func (s *Store) Prune(ctx context.Context, auditRetention, renewGrace time.Duration) (store.PruneResult, error) {
 	var res store.PruneResult
 	err := s.mutate(ctx, func(st *store.State) (bool, error) {
 		var changed bool
 		var perr error
-		res, changed, perr = st.Prune(s.now(), retain)
+		res, changed, perr = st.Prune(s.now(), auditRetention, renewGrace)
 		return changed, perr
 	})
 	if err != nil {
@@ -333,6 +333,20 @@ func (s *Store) BurnEnrollment(ctx context.Context, kid, certSerial string, at t
 // RevokeCert implements store.Store.
 func (s *Store) RevokeCert(ctx context.Context, rc store.RevokedCert) error {
 	return s.mutate(ctx, func(st *store.State) (bool, error) { return st.RevokeCert(rc, s.now) })
+}
+
+// ConfirmRenewal implements store.Store.
+func (s *Store) ConfirmRenewal(ctx context.Context, replacement string, previous store.RevokedCert) (store.RevokedCert, error) {
+	var recorded store.RevokedCert
+	err := s.mutate(ctx, func(st *store.State) (bool, error) {
+		changed, err := st.ConfirmRenewal(replacement, previous, s.now)
+		recorded = st.RevokedCerts[previous.Serial]
+		return changed, err
+	})
+	if err != nil {
+		return store.RevokedCert{}, err
+	}
+	return recorded, nil
 }
 
 // ListRevokedCerts implements store.Store.

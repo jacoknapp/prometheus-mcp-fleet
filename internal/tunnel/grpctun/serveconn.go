@@ -27,9 +27,8 @@ type DialerConfig struct {
 	Endpoint string
 	// Logger receives connection lifecycle events. Defaults to slog.Default().
 	Logger *slog.Logger
-	// Generation is the spoke process start time in Unix nanoseconds. It is
-	// stamped onto every Describe reply and is what the hub's
-	// Session.Generation reports.
+	// Generation identifies the spoke's credential generation for this dial.
+	// A full Describe reply carries it to the hub's Session.Generation.
 	Generation int64
 	// Keepalive configures the spoke's HTTP/2 ping enforcement policy. See
 	// KeepaliveParams.
@@ -37,6 +36,9 @@ type DialerConfig struct {
 	// MaxChunkBytes is the body chunk size. Default and maximum 64 KiB, which
 	// is what the proto documents.
 	MaxChunkBytes int
+	// OnRegistered runs on the ServeConn goroutine once this hub acknowledges
+	// adoption. It must return promptly and always finishes before ServeConn.
+	OnRegistered func()
 }
 
 // ServeConn runs the spoke half of the tunnel over an already-connected,
@@ -76,8 +78,13 @@ func ServeConn(ctx context.Context, conn net.Conn, cfg DialerConfig, h tunnel.Ha
 		grpc.MaxRecvMsgSize(maxCallBytes),
 		grpc.MaxSendMsgSize(maxCallBytes),
 	)
+	var registered chan struct{}
+	if cfg.OnRegistered != nil {
+		registered = make(chan struct{})
+	}
 	fleetv1.RegisterSpokeServiceServer(srv, &spokeServer{
 		h:          h,
+		registered: registered,
 		generation: cfg.Generation,
 		chunkBytes: chunk,
 	})
@@ -92,15 +99,21 @@ func ServeConn(ctx context.Context, conn net.Conn, cfg DialerConfig, h tunnel.Ha
 		// logged at debug and nothing else.
 		serveDone error
 	)
-	select {
-	case serveDone = <-serveErr:
-	case <-ctx.Done():
-		cancelled = true
-		// Stop, not GracefulStop: the hub has already been told to go away by
-		// the caller's shutdown sequence, and a spoke that lingers keeps the
-		// hub routing queries at a process that is exiting.
-		srv.Stop()
-		serveDone = <-serveErr
+serving:
+	for {
+		select {
+		case <-registered:
+			cfg.OnRegistered()
+			registered = nil
+		case serveDone = <-serveErr:
+			break serving
+		case <-ctx.Done():
+			cancelled = true
+			// Stop immediately so the hub releases this route on shutdown.
+			srv.Stop()
+			serveDone = <-serveErr
+			break serving
+		}
 	}
 	log.DebugContext(ctx, "spoke tunnel grpc server returned",
 		slog.String("endpoint", cfg.Endpoint), slog.Any("error", serveDone))

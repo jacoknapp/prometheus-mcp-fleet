@@ -24,6 +24,9 @@ import (
 // handler chain runs.
 const RequestIDHeader = "X-Request-Id"
 
+// PrincipalExtraKey identifies the verified principal in auth.TokenInfo.Extra.
+const PrincipalExtraKey = "github.com/jacoknapp/prometheus-mcp-fleet/principal"
+
 // Middleware returns HTTP middleware that authenticates the request's bearer
 // credential and, on success, calls the next handler with the principal in the
 // request context.
@@ -84,9 +87,9 @@ func (v *Verifier) Middleware(want fleet.KeyClass) func(http.Handler) http.Handl
 //
 // The returned auth.TokenInfo carries the key identifier as UserID -- it is
 // public by design -- the credential's own expiry, and a scope list derived
-// from the key's [fleet.Scope]. The scope list is advisory metadata for the
-// client: authorization is enforced by internal/promproxy and internal/mcptools
-// against the [fleet.Scope] on the principal, never against these strings.
+// from the key's [fleet.Scope]. Extra carries the same verified principal so
+// the SDK can pass it to tool and resource handlers. The scope list is advisory
+// metadata for clients. Authorization uses the principal's [fleet.Scope].
 func (v *Verifier) TokenVerifier(want fleet.KeyClass) func(ctx context.Context, tok string, r *http.Request) (*auth.TokenInfo, error) {
 	return func(ctx context.Context, tok string, r *http.Request) (*auth.TokenInfo, error) {
 		if r != nil {
@@ -107,9 +110,10 @@ func (v *Verifier) TokenVerifier(want fleet.KeyClass) func(ctx context.Context, 
 			Expiration: expiry,
 			UserID:     p.KID,
 			Extra: map[string]any{
-				"class": string(p.Class),
-				"role":  string(p.Role),
-				"name":  p.Name,
+				PrincipalExtraKey: p,
+				"class":           string(p.Class),
+				"role":            string(p.Role),
+				"name":            p.Name,
 			},
 		}, nil
 	}

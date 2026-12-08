@@ -5,148 +5,13 @@ package mcpsurface
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jacoknapp/prometheus-mcp-fleet/internal/fleet"
 )
-
-// TestPrincipalVerifierStoresPrincipal covers the wrapper's whole contract:
-// the base verifier's TokenInfo survives, and the resolved principal is
-// reachable through [PrincipalOf].
-func TestPrincipalVerifierStoresPrincipal(t *testing.T) {
-	t.Parallel()
-	want := testPrincipal("kid-wrapped")
-	expiry := time.Now().Add(30 * time.Minute)
-
-	tests := []struct {
-		name string
-		base *auth.TokenInfo
-	}{
-		{
-			name: "the base leaves Extra nil",
-			base: &auth.TokenInfo{UserID: "kid-wrapped", Expiration: expiry},
-		},
-		{
-			name: "the base already populated Extra",
-			base: &auth.TokenInfo{
-				UserID: "kid-wrapped", Expiration: expiry,
-				Extra: map[string]any{"issuer": "hub"},
-			},
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var sawToken string
-			v := PrincipalVerifier(
-				func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-					sawToken = token
-					return tc.base, nil
-				},
-				func(_ context.Context, token string) (*fleet.Principal, error) {
-					if token != testToken {
-						t.Errorf("resolve saw token %q", token)
-					}
-					return want, nil
-				},
-			)
-			info, err := v(t.Context(), testToken, nil)
-			if err != nil {
-				t.Fatalf("verify: %v", err)
-			}
-			if sawToken != testToken {
-				t.Errorf("base saw token %q", sawToken)
-			}
-			if info.UserID != "kid-wrapped" || !info.Expiration.Equal(expiry) {
-				t.Errorf("the base TokenInfo did not survive: %+v", info)
-			}
-			got := PrincipalOf(info.Extra)
-			if got != want {
-				t.Fatalf("PrincipalOf = %v, want the resolved principal", got)
-			}
-			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("principal (-want +got):\n%s", diff)
-			}
-			// Pre-existing Extra entries must not be clobbered.
-			if _, had := tc.base.Extra["issuer"]; len(tc.base.Extra) > 1 && !had {
-				t.Error("the wrapper dropped an existing Extra entry")
-			}
-		})
-	}
-}
-
-// errResolve is a sentinel the resolve failure test asserts on.
-var errResolve = errors.New("revoked")
-
-// TestPrincipalVerifierErrors covers both failure paths. A resolve failure
-// must present as an invalid token so the middleware answers 401 with a
-// challenge, not 500.
-func TestPrincipalVerifierErrors(t *testing.T) {
-	t.Parallel()
-	baseErr := errors.New("store unavailable")
-
-	tests := []struct {
-		name        string
-		base        TokenVerifier
-		resolve     func(context.Context, string) (*fleet.Principal, error)
-		wantIs      error
-		wantNotIs   error
-		wantMessage string
-	}{
-		{
-			name: "the base verifier's error is returned unchanged",
-			base: func(context.Context, string, *http.Request) (*auth.TokenInfo, error) {
-				return nil, baseErr
-			},
-			resolve: func(context.Context, string) (*fleet.Principal, error) {
-				t.Error("resolve ran after the base verifier failed")
-				return nil, nil
-			},
-			wantIs:    baseErr,
-			wantNotIs: auth.ErrInvalidToken,
-		},
-		{
-			name: "a resolve failure becomes an invalid token",
-			base: func(context.Context, string, *http.Request) (*auth.TokenInfo, error) {
-				return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
-			},
-			resolve: func(context.Context, string) (*fleet.Principal, error) {
-				return nil, errResolve
-			},
-			wantIs:      auth.ErrInvalidToken,
-			wantMessage: "revoked",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			v := PrincipalVerifier(tc.base, tc.resolve)
-			info, err := v(t.Context(), testToken, nil)
-			if info != nil {
-				t.Errorf("a failed verification produced %+v", info)
-			}
-			if !errors.Is(err, tc.wantIs) {
-				t.Fatalf("err = %v, want errors.Is %v", err, tc.wantIs)
-			}
-			if tc.wantNotIs != nil && errors.Is(err, tc.wantNotIs) {
-				t.Errorf("err = %v, must not be %v", err, tc.wantNotIs)
-			}
-			// The cause must stay reachable: an operator debugging a 401 needs
-			// to know it was a revocation and not a bad signature.
-			if tc.name == "a resolve failure becomes an invalid token" &&
-				!errors.Is(err, errResolve) {
-				t.Errorf("err = %v lost the underlying cause", err)
-			}
-		})
-	}
-}
 
 // TestPrincipalOf covers every way the Extra map can fail to carry a
 // principal. Each must give nil rather than panic: PrincipalOf is what stands
@@ -191,18 +56,9 @@ func TestPrincipalExtraKeyIsNamespaced(t *testing.T) {
 	}
 }
 
-// TestUnwrappedVerifierDeniesCleanly is the regression test for a bug that
-// shipped: the raw authn verifier was passed to Options.Verifier without
-// [PrincipalVerifier] around it. Authentication then succeeded — the HTTP
-// layer happily returned 200 on the auth check — while every tool call failed
-// with "requires an authenticated principal", because TokenInfo.Extra carried
-// no principal for [PrincipalOf] to find.
-//
-// The behaviour under test is that this misconfiguration degrades to a clean,
-// diagnosable authorization denial and never to a nil-pointer panic in a tool
-// handler. Both halves are asserted: the HTTP request is authenticated, and
-// the tool sees a nil principal.
-func TestUnwrappedVerifierDeniesCleanly(t *testing.T) {
+// TestVerifierWithoutPrincipalDeniesCleanly checks that a missing principal
+// produces an authorization error in the tool after HTTP authentication.
+func TestVerifierWithoutPrincipalDeniesCleanly(t *testing.T) {
 	t.Parallel()
 	s := newTestServer(t, nil) // okVerifier returns a TokenInfo with no Extra.
 
@@ -232,7 +88,7 @@ func TestUnwrappedVerifierDeniesCleanly(t *testing.T) {
 			"the bug being pinned is that it does not")
 	}
 	if sawPrincipal != nil {
-		t.Errorf("PrincipalOf recovered %v from an unwrapped verifier", sawPrincipal)
+		t.Errorf("tool received an unexpected principal: %v", sawPrincipal)
 	}
 	code, ok := ErrorCode(err)
 	if !ok || code != CodeUnauthenticated {
@@ -241,17 +97,13 @@ func TestUnwrappedVerifierDeniesCleanly(t *testing.T) {
 	}
 }
 
-// TestWrappedVerifierReachesTheTool is the other half: with the verifier
-// wrapped as intended, the principal arrives in the handler intact.
-func TestWrappedVerifierReachesTheTool(t *testing.T) {
+func TestVerifierPrincipalReachesTheTool(t *testing.T) {
 	t.Parallel()
 	want := testPrincipal("kid-e2e")
 	base := okVerifier()
+	base.info.Extra = map[string]any{PrincipalExtraKey: want}
 	s := newTestServer(t, func(o *Options) {
-		o.Verifier = PrincipalVerifier(
-			base.TokenVerifier(),
-			func(context.Context, string) (*fleet.Principal, error) { return want, nil },
-		)
+		o.Verifier = base.TokenVerifier()
 	})
 
 	AddTool(s, Tool{Name: "whoami", Description: "d"},

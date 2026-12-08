@@ -62,6 +62,9 @@ type Options struct {
 	// Metrics receives connection and certificate gauges. Nil uses
 	// [NopMetrics].
 	Metrics Metrics
+	// IsRevoked rechecks the admitting serial immediately before publishing a
+	// session. It runs under the registry lock and must only read local cache.
+	IsRevoked func(string) bool
 	// FactsPollInterval is how often each live session is re-Described.
 	// Defaults to [DefaultFactsPollInterval]; must not be negative.
 	FactsPollInterval time.Duration
@@ -121,6 +124,10 @@ type slot struct {
 	// It is written once, before the slot is published, and read-only after,
 	// so it needs no lock.
 	certSerial string
+	// predecessor is the signed renewal predecessor of this slot’s leaf.
+	predecessor string
+	// requests counts query leases acquired while the slot was routable.
+	requests int
 	// cancel stops this session's facts poller.
 	cancel context.CancelFunc
 	// facts is this pod's own view of the cluster: its last Describe folded
@@ -146,7 +153,10 @@ type Registry struct {
 
 	mu      sync.RWMutex
 	entries map[string]*entry
-	closed  bool
+	// draining holds displaced or retired slots until their last query returns.
+	draining  map[*slot]victim
+	isRevoked func(string) bool
+	closed    bool
 
 	// anonSeq mints a unique slot key for a session whose identity carries
 	// neither InstanceID nor CertSerial, so that two such anonymous sessions
@@ -182,6 +192,8 @@ func New(opts Options) (*Registry, error) {
 		grace:               opts.DisconnectGrace,
 		authoritativeLabels: opts.AuthoritativeLabels,
 		entries:             make(map[string]*entry),
+		draining:            make(map[*slot]victim),
+		isRevoked:           opts.IsRevoked,
 		done:                make(chan struct{}),
 	}
 	if r.log == nil {
@@ -232,7 +244,8 @@ func New(opts Options) (*Registry, error) {
 // When a slot with that key already exists, the newcomer wins only if its
 // generation is greater than or equal to the incumbent's — this is the same
 // reconnect race as before, now scoped to one slot instead of the whole
-// cluster. On a win the incumbent is closed with reason [ReplacedReason]; on a
+// cluster. On a win the incumbent is closed with reason [ReplacedReason]. A
+// change of certificate lets already-assigned queries finish first. On a
 // loss the newcomer is rejected with [ErrStaleGeneration] and the transport
 // should hang up. Equal generations resolve in favour of the newcomer because
 // a spoke that re-dialled without restarting is by definition the one that
@@ -287,6 +300,7 @@ func (r *Registry) OnSession(ctx context.Context, s tunnel.Session) (func(), err
 		generation:  gen,
 		fingerprint: facts.Fingerprint,
 		certSerial:  ident.CertSerial,
+		predecessor: ident.PredecessorSerial,
 		cancel:      pcancel,
 		facts:       cluster,
 		spokeLabels: maps.Clone(facts.Cluster.Labels),
@@ -298,12 +312,29 @@ func (r *Registry) OnSession(ctx context.Context, s tunnel.Session) (func(), err
 		pcancel()
 		return nil, fmt.Errorf("%w: %w", ErrRejectedSession, ErrClosed)
 	}
+	if r.isRevoked != nil && r.isRevoked(ident.CertSerial) {
+		r.mu.Unlock()
+		pcancel()
+		return nil, fmt.Errorf("%w: certificate revoked during admission", ErrRejectedSession)
+	}
+	select {
+	case <-s.Done():
+		r.mu.Unlock()
+		pcancel()
+		return nil, fmt.Errorf("%w: %w", ErrRejectedSession, tunnel.ErrSessionClosed)
+	default:
+	}
 	e, ok := r.entries[id]
 	if !ok {
 		e = &entry{slots: make(map[string]*slot, 1)}
 		r.entries[id] = e
 	}
 	prev := e.slots[key]
+	if prev != nil && prev.predecessor != "" && prev.predecessor == sl.certSerial {
+		r.mu.Unlock()
+		pcancel()
+		return nil, fmt.Errorf("%w: active session already uses the successor certificate", ErrRejectedSession)
+	}
 	if prev != nil && gen < prev.generation {
 		r.mu.Unlock()
 		pcancel()
@@ -315,6 +346,11 @@ func (r *Registry) OnSession(ctx context.Context, s tunnel.Session) (func(), err
 	// fresh Describe is authoritative and the identity is re-derived from the
 	// certificate.
 	e.slots[key] = sl
+	// A new leaf on the same pod can take over while its predecessor still
+	// has healthy streams. Select the new slot and retire the old one in the
+	// same critical section as request acquisition.
+	draining := prev != nil && prev.certSerial != "" && sl.certSerial != "" && prev.certSerial != sl.certSerial &&
+		r.drainLocked(victim{id: id, key: key, slot: prev})
 	// Registering the poller under the same lock Close takes is what makes
 	// Close's WaitGroup.Wait safe: an Add either precedes it or is refused.
 	r.wg.Add(1)
@@ -327,7 +363,9 @@ func (r *Registry) OnSession(ctx context.Context, s tunnel.Session) (func(), err
 		// its poller first means it cannot resurrect facts for the slot it no
 		// longer owns.
 		prev.cancel()
-		go r.closeSession(prev.session, id, ReplacedReason)
+		if !draining {
+			go r.closeSession(prev.session, id, ReplacedReason)
+		}
 		r.log.WarnContext(ctx, "registry: replacing session",
 			"cluster", id, "old_generation", prev.generation, "new_generation", gen)
 	}
@@ -527,6 +565,7 @@ func (r *Registry) release(id, key string, sl *slot) {
 
 	now := r.now()
 	r.mu.Lock()
+	delete(r.draining, sl)
 	e, ok := r.entries[id]
 	if !ok || e.slots[key] != sl {
 		r.mu.Unlock()
@@ -601,7 +640,19 @@ func (r *Registry) CloseRevoked(serials ...string) []string {
 // store. See [Registry.CloseRevoked] for the return value and the ordering
 // guarantee.
 func (r *Registry) CloseRevokedBy(isRevoked func(serial string) bool) []string {
-	if isRevoked == nil {
+	return r.retireBy(isRevoked, false)
+}
+
+// RetireSupersededBy removes sessions on retired certificates from routing
+// immediately. Queries already assigned to them may finish reading their
+// responses before the transport is closed. Returns one cluster ID per slot
+// removed, sorted. A subsequent manual revocation can interrupt that drain.
+func (r *Registry) RetireSupersededBy(isSuperseded func(string) bool) []string {
+	return r.retireBy(isSuperseded, true)
+}
+
+func (r *Registry) retireBy(matches func(string) bool, graceful bool) []string {
+	if matches == nil {
 		return nil
 	}
 
@@ -618,6 +669,11 @@ func (r *Registry) CloseRevokedBy(isRevoked func(serial string) bool) []string {
 			candidates = append(candidates, victim{id: id, key: key, slot: sl})
 		}
 	}
+	if !graceful {
+		for _, v := range r.draining {
+			candidates = append(candidates, v)
+		}
+	}
 	r.mu.RUnlock()
 
 	verdict := make(map[string]bool, len(candidates))
@@ -625,14 +681,14 @@ func (r *Registry) CloseRevokedBy(isRevoked func(serial string) bool) []string {
 	for _, c := range candidates {
 		revoked, judged := verdict[c.slot.certSerial]
 		if !judged {
-			revoked = isRevoked(c.slot.certSerial)
+			revoked = matches(c.slot.certSerial)
 			verdict[c.slot.certSerial] = revoked
 		}
 		if revoked {
 			victims = append(victims, c)
 		}
 	}
-	return r.closeVictims(victims)
+	return r.closeVictims(victims, graceful)
 }
 
 // victim is one session selected for revocation teardown, together with the
@@ -645,8 +701,8 @@ type victim struct {
 }
 
 // closeVictims detaches and closes the selected sessions, returning one cluster
-// ID per session actually closed, sorted.
-func (r *Registry) closeVictims(victims []victim) []string {
+// ID per session detached or force-closed, sorted.
+func (r *Registry) closeVictims(victims []victim, graceful bool) []string {
 	if len(victims) == 0 {
 		return nil
 	}
@@ -655,18 +711,25 @@ func (r *Registry) closeVictims(victims []victim) []string {
 	type closure struct {
 		victim
 		poolSize int
+		draining bool
 	}
 	closures := make([]closure, 0, len(victims))
 	r.mu.Lock()
 	for _, v := range victims {
-		e, ok := r.entries[v.id]
-		if !ok || e.slots[v.key] != v.slot {
+		e := r.entries[v.id]
+		if _, draining := r.draining[v.slot]; draining && !graceful {
+			delete(r.draining, v.slot)
+			closures = append(closures, closure{victim: v, poolSize: -1})
+			continue
+		}
+		if e == nil || e.slots[v.key] != v.slot {
 			// Released, displaced by a reconnect, or swept by Close between
 			// the snapshot and here. Whoever replaced it owns the slot now,
 			// and closing it would take down a session that is not revoked.
 			continue
 		}
-		closures = append(closures, closure{victim: v, poolSize: r.detachLocked(v.id, e, v.key, v.slot, now)})
+		poolSize := r.detachLocked(v.id, e, v.key, v.slot, now)
+		closures = append(closures, closure{victim: v, poolSize: poolSize, draining: graceful && r.drainLocked(v)})
 	}
 	n := r.connectedLocked()
 	r.mu.Unlock()
@@ -674,6 +737,10 @@ func (r *Registry) closeVictims(victims []victim) []string {
 		return nil
 	}
 
+	reason, message := RevokedReason, "registry: closing session for a revoked certificate"
+	if graceful {
+		reason, message = ReplacedReason, "registry: retiring superseded certificate session"
+	}
 	var wg sync.WaitGroup
 	out := make([]string, 0, len(closures))
 	for _, c := range closures {
@@ -681,15 +748,17 @@ func (r *Registry) closeVictims(victims []victim) []string {
 		// Cancel the facts poller before the close so it cannot log a failed
 		// Describe against a session that is being torn down deliberately.
 		c.slot.cancel()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.closeSession(c.slot.session, c.id, RevokedReason)
-		}()
-		r.metrics.SpokeConnected(c.id, c.poolSize > 0)
-		r.reportSessions(c.id, c.poolSize)
-		r.log.Warn("registry: closing session for a revoked certificate",
-			"cluster", c.id, "cert_serial", c.slot.certSerial, "pool_size", c.poolSize)
+		if !c.draining {
+			wg.Go(func() {
+				r.closeSession(c.slot.session, c.id, reason)
+			})
+		}
+		if c.poolSize >= 0 {
+			r.metrics.SpokeConnected(c.id, c.poolSize > 0)
+			r.reportSessions(c.id, c.poolSize)
+		}
+		r.log.Warn(message,
+			"cluster", c.id, "cert_serial", c.slot.certSerial, "draining", c.draining)
 	}
 	r.metrics.SpokesConnected(n)
 	wg.Wait()
@@ -707,7 +776,8 @@ func (r *Registry) closeSession(s tunnel.Session, id, reason string) {
 	}
 }
 
-// Session returns one live tunnel for a cluster, round-robin across pods that
+// Session returns a snapshot of a live tunnel. Use [Registry.AcquireSession]
+// for a query that must survive renewal. It selects round-robin across pods that
 // report a reachable Prometheus. If none do, it falls back to the live pool so
 // degraded clusters remain queryable while their cached facts recover.
 //
@@ -720,24 +790,61 @@ func (r *Registry) closeSession(s tunnel.Session, id, reason string) {
 // cluster inside its disconnect grace window reports only the former, and
 // [Registry.Cluster] still yields its LastSeen.
 func (r *Registry) Session(clusterID string) (tunnel.Session, error) {
-	now := r.now()
 	r.mu.RLock()
-	e, ok := r.entries[clusterID]
-	live := ok && r.presentLocked(e, now)
-	var s tunnel.Session
-	if live {
-		s = r.pickLocked(e)
+	defer r.mu.RUnlock()
+	sl, err := r.sessionLocked(clusterID)
+	if err != nil {
+		return nil, err
 	}
-	r.mu.RUnlock()
+	return sl.session, nil
+}
 
-	if !live {
+// AcquireSession pins a routable session for the complete duration of a
+// query. The caller must release it after closing the response body.
+func (r *Registry) AcquireSession(clusterID string) (tunnel.Session, func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sl, err := r.sessionLocked(clusterID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sl.requests++
+	return sl.session, sync.OnceFunc(func() {
+		r.mu.Lock()
+		sl.requests--
+		_, draining := r.draining[sl]
+		finished := draining && sl.requests == 0
+		if finished {
+			delete(r.draining, sl)
+		}
+		r.mu.Unlock()
+		if finished {
+			r.closeSession(sl.session, clusterID, ReplacedReason)
+		}
+	}), nil
+}
+
+// drainLocked retains a non-routable slot until its outstanding leases end.
+// False means the caller can close the session immediately.
+func (r *Registry) drainLocked(v victim) bool {
+	if v.slot.requests == 0 {
+		return false
+	}
+	r.draining[v.slot] = v
+	return true
+}
+
+func (r *Registry) sessionLocked(clusterID string) (*slot, error) {
+	e, ok := r.entries[clusterID]
+	if !ok || !r.presentLocked(e, r.now()) {
 		return nil, fmt.Errorf("cluster %s: %w",
 			clusterID, errors.Join(ErrUnknownCluster, tunnel.ErrNotConnected))
 	}
-	if s == nil {
+	sl := r.pickLocked(e)
+	if sl == nil {
 		return nil, fmt.Errorf("cluster %s: %w", clusterID, tunnel.ErrNotConnected)
 	}
-	return s, nil
+	return sl, nil
 }
 
 // pickLocked returns one live session from e's pool, round-robin across
@@ -748,7 +855,7 @@ func (r *Registry) Session(clusterID string) (tunnel.Session, error) {
 // tunnel alone does not make a pod with a failed upstream useful for queries.
 // Falling back only when every live slot is degraded preserves diagnostics
 // and lets recovered upstreams answer before the next facts refresh.
-func (r *Registry) pickLocked(e *entry) tunnel.Session {
+func (r *Registry) pickLocked(e *entry) *slot {
 	keys := make([]string, 0, len(e.slots))
 	healthy := make([]string, 0, len(e.slots))
 	for k, sl := range e.slots {
@@ -777,7 +884,7 @@ func (r *Registry) pickLocked(e *entry) tunnel.Session {
 	// value is only ever used modulo the slot count, so masking costs
 	// nothing and removes the overflow.
 	start := int((e.rr.Add(1) - 1) & math.MaxInt32)
-	return e.slots[keys[start%len(keys)]].session
+	return e.slots[keys[start%len(keys)]]
 }
 
 // Cluster returns the merged public view of one cluster. The second result is
@@ -847,7 +954,8 @@ func (r *Registry) mergedLocked(id string, e *entry) fleet.Cluster {
 // List returns every cluster the registry knows about, ordered by ID. The
 // returned slice and every map and slice reachable from it are copies.
 func (r *Registry) List() []fleet.Cluster {
-	return r.filter(nil)
+	out, _ := r.filter(nil, nil)
+	return out
 }
 
 // Visible returns the clusters p is authorized to reach, ordered by ID.
@@ -856,19 +964,33 @@ func (r *Registry) List() []fleet.Cluster {
 // did-you-mean suggestion. A nil principal, or one with no scope, sees
 // nothing: [fleet.Scope] is deny-by-default.
 func (r *Registry) Visible(p *fleet.Principal) []fleet.Cluster {
+	out, _ := r.VisibleIfConnected(p, nil)
+	return out
+}
+
+// VisibleIfConnected returns the scoped inventory only when every expected ID
+// has a live local session. Admission and selection share one registry snapshot.
+func (r *Registry) VisibleIfConnected(p *fleet.Principal, expected []string) ([]fleet.Cluster, bool) {
 	if p == nil || p.Scope == nil {
-		return nil
+		return nil, false
 	}
-	return r.filter(func(c fleet.Cluster) bool {
+	return r.filter(expected, func(c fleet.Cluster) bool {
 		return p.Scope.AllowsCluster(c.ID, c.Labels)
 	})
 }
 
 // filter copies out the entries that are present and, when keep is non-nil,
 // accepted by it.
-func (r *Registry) filter(keep func(fleet.Cluster) bool) []fleet.Cluster {
+func (r *Registry) filter(expected []string, keep func(fleet.Cluster) bool) ([]fleet.Cluster, bool) {
 	now := r.now()
 	r.mu.RLock()
+	for _, id := range expected {
+		e := r.entries[id]
+		if e == nil || len(e.slots) == 0 {
+			r.mu.RUnlock()
+			return nil, false
+		}
+	}
 	out := make([]fleet.Cluster, 0, len(r.entries))
 	for id, e := range r.entries {
 		if !r.presentLocked(e, now) {
@@ -884,7 +1006,7 @@ func (r *Registry) filter(keep func(fleet.Cluster) bool) []fleet.Cluster {
 	slices.SortFunc(out, func(a, b fleet.Cluster) int {
 		return strings.Compare(a.ID, b.ID)
 	})
-	return out
+	return out, true
 }
 
 // LiveCertSerials reports the certificate serial of every session currently
@@ -908,6 +1030,9 @@ func (r *Registry) LiveCertSerials() map[string]bool {
 				out[sl.certSerial] = true
 			}
 		}
+	}
+	for sl := range r.draining {
+		out[sl.certSerial] = true
 	}
 	return out
 }
@@ -1005,6 +1130,10 @@ func (r *Registry) Close(reason string) {
 			targets = append(targets, target{id, sl.session})
 		}
 	}
+	for sl, v := range r.draining {
+		targets = append(targets, target{v.id, sl.session})
+	}
+	clear(r.draining)
 	r.entries = make(map[string]*entry)
 	close(r.done)
 	r.mu.Unlock()

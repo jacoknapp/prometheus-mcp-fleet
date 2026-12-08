@@ -42,18 +42,21 @@ type coverage struct {
 	discover bool
 
 	mu sync.Mutex
-	// live counts tunnels per hub ServerID. A count rather than a set because
-	// two dialers can briefly hold tunnels to the same replica -- during a
-	// reconnect race, or before a duplicate notices itself -- and the replica
-	// is still covered until the last one drops.
-	live map[string]int
+	// live records which certificate each replica is serving. During renewal
+	// the predecessor and its replacement can cover the same replica.
+	live map[string]map[string]tunnelCount
 	// want is the replica count the hub last advertised. Zero means the hub
 	// could not tell us, in which case one tunnel is all this endpoint needs.
 	want int
 }
 
+type tunnelCount struct {
+	connected  int
+	registered int
+}
+
 func newCoverage(discover bool) *coverage {
-	c := &coverage{discover: discover, live: make(map[string]int)}
+	c := &coverage{discover: discover, live: make(map[string]map[string]tunnelCount)}
 	if !discover {
 		c.want = 1
 	}
@@ -73,7 +76,7 @@ func newCoverage(discover bool) *coverage {
 // the only way a settled spoke ever learns the hub scaled up. Without it a
 // new replica receives MCP traffic immediately and answers "cluster not
 // connected" until some unrelated reconnect happens to land there.
-func (c *coverage) join(serverID string, replicas int) (duplicate bool) {
+func (c *coverage) join(serverID string, replicas int, serial string) (duplicate bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.discover {
@@ -84,20 +87,86 @@ func (c *coverage) join(serverID string, replicas int) (duplicate bool) {
 			c.want = replicas
 		}
 	}
-	already := c.live[serverID] > 0
-	c.live[serverID]++
-	return already
+	if c.live[serverID] == nil {
+		c.live[serverID] = make(map[string]tunnelCount, 2)
+	}
+	count := c.live[serverID][serial]
+	duplicate = count.connected > 0
+	count.connected++
+	c.live[serverID][serial] = count
+	return duplicate
 }
 
 // leave records that a tunnel to serverID has ended.
-func (c *coverage) leave(serverID string) {
+func (c *coverage) leave(serverID, serial string, registered bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.live[serverID] <= 1 {
-		delete(c.live, serverID)
-		return
+	certs := c.live[serverID]
+	count := certs[serial]
+	if count.connected <= 1 {
+		delete(certs, serial)
+	} else {
+		count.connected--
+		if registered {
+			count.registered--
+		}
+		certs[serial] = count
 	}
-	c.live[serverID]--
+	if len(certs) == 0 {
+		delete(c.live, serverID)
+	}
+}
+
+func (c *coverage) register(serverID, serial string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	certs := c.live[serverID]
+	count := certs[serial]
+	count.registered++
+	certs[serial] = count
+}
+
+func (c *coverage) hasPredecessor(serverID, serial string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for used := range c.live[serverID] {
+		if used != serial {
+			return true
+		}
+	}
+	return false
+}
+
+// replacementReady requires an admitted replacement for each live replica
+// and the advertised replica count. A zero count means discovery is still cold.
+func (c *coverage) replacementReady(serial string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.want == 0 || len(c.live) < c.want {
+		return false
+	}
+	for _, certs := range c.live {
+		if certs[serial].registered == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// predecessorTunnels is the temporary overlap budget for pinned dialers. A
+// predecessor can keep serving while one replacement pool searches for peers.
+func (c *coverage) predecessorTunnels(serial string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, certs := range c.live {
+		for used, live := range certs {
+			if used != serial {
+				count += live.connected
+			}
+		}
+	}
+	return min(count, maxAdvertisedReplicas)
 }
 
 // state reports how many distinct replicas are covered and how many are wanted.
@@ -105,6 +174,18 @@ func (c *coverage) state() (covered, want int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.live), c.want
+}
+
+func (c *coverage) coveredWith(serial string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	covered := 0
+	for _, certs := range c.live {
+		if certs[serial].connected > 0 {
+			covered++
+		}
+	}
+	return covered
 }
 
 // dialers is how many concurrent dial loops this endpoint should run.

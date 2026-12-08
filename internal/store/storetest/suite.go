@@ -73,6 +73,7 @@ func RunSuite(t *testing.T, open OpenFunc) {
 		{"BurnEnrollmentReusableUnlimited", testBurnEnrollmentReusableUnlimited},
 		{"BurnEnrollmentReusableCapped", testBurnEnrollmentReusableCapped},
 		{"RevokedCerts", testRevokedCerts},
+		{"ConfirmRenewal", testConfirmRenewal},
 		{"RevokedCertsOrdering", testRevokedCertsOrdering},
 		{"RevokedCertValidates", testRevokedCertValidates},
 		{"EpochMonotonic", testEpochMonotonic},
@@ -462,7 +463,7 @@ func testPrune(t *testing.T, s store.Store) {
 	}
 
 	before := mustEpoch(t, s)
-	res, err := s.Prune(ctx, retain)
+	res, err := s.Prune(ctx, retain, 0)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
@@ -491,7 +492,7 @@ func testPrune(t *testing.T, s store.Store) {
 	}
 
 	// Idempotent: a second pass finds nothing and must not write.
-	again, err := s.Prune(ctx, retain)
+	again, err := s.Prune(ctx, retain, 0)
 	if err != nil {
 		t.Fatalf("Prune (second): %v", err)
 	}
@@ -526,7 +527,7 @@ func testPruneKeepsWhatStillDecides(t *testing.T, s store.Store) {
 		t.Fatalf("RevokeCert: %v", err)
 	}
 
-	res, err := s.Prune(ctx, 0)
+	res, err := s.Prune(ctx, 0, 0)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
 	}
@@ -545,7 +546,7 @@ func testPruneKeepsWhatStillDecides(t *testing.T, s store.Store) {
 // testPruneRejectsNegativeRetention: a negative window would prune records
 // that have not stopped mattering yet.
 func testPruneRejectsNegativeRetention(t *testing.T, s store.Store) {
-	if _, err := s.Prune(t.Context(), -time.Hour); !errors.Is(err, store.ErrInvalid) {
+	if _, err := s.Prune(t.Context(), -time.Hour, 0); !errors.Is(err, store.ErrInvalid) {
 		t.Fatalf("Prune(negative) = %v, want ErrInvalid", err)
 	}
 }
@@ -1334,5 +1335,52 @@ func testClosedStore(t *testing.T, s store.Store) {
 		if err := op.err(); !errors.Is(err, store.ErrClosed) {
 			t.Errorf("%s after Close: error = %v, want ErrClosed", op.name, err)
 		}
+	}
+}
+
+func testConfirmRenewal(t *testing.T, s store.Store) {
+	ctx := t.Context()
+	previous := store.RevokedCert{Serial: "123", NotAfter: tBase.Add(-time.Hour), RevokedAt: tBase}
+	record, err := s.ConfirmRenewal(ctx, "234", previous)
+	if err != nil || !record.Superseded || record.Serial != previous.Serial {
+		t.Fatalf("initial confirmation = %+v, %v", record, err)
+	}
+	epoch, err := s.Epoch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replay, err := s.ConfirmRenewal(ctx, "234", previous); err != nil || replay != record {
+		t.Fatalf("confirmation replay = %+v, %v, want %+v", replay, err, record)
+	}
+	if next, err := s.Epoch(ctx); err != nil || next != epoch {
+		t.Fatalf("confirmation replay advanced epoch from %d to %d: %v", epoch, next, err)
+	}
+
+	admin := store.RevokedCert{Serial: "345", NotAfter: tBase.Add(-2 * time.Hour), RevokedAt: tBase, Reason: "operator"}
+	if err := s.RevokeCert(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	previous.Serial = admin.Serial
+	adminExpected := admin
+	adminExpected.NotAfter = previous.NotAfter
+	if got, err := s.ConfirmRenewal(ctx, "234", previous); err != nil || got != adminExpected {
+		t.Fatalf("confirm after operator revocation = %+v, %v, want %+v", got, err, adminExpected)
+	}
+	if _, err := s.ConfirmRenewal(ctx, admin.Serial, store.RevokedCert{Serial: "456", NotAfter: tExpires}); !errors.Is(err, store.ErrRevoked) {
+		t.Fatalf("revoked replacement: %v", err)
+	}
+	if _, err := s.ConfirmRenewal(ctx, "", previous); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("missing replacement: %v", err)
+	}
+	if res, err := s.Prune(ctx, 7*24*time.Hour, time.Hour); err != nil || !res.Empty() {
+		t.Fatalf("prune at renewal grace boundary = %+v, %v", res, err)
+	}
+	if res, err := s.Prune(ctx, 7*24*time.Hour, time.Hour-time.Second); err != nil || res.RevokedCerts != 1 {
+		t.Fatalf("prune after renewal grace = %+v, %v", res, err)
+	}
+	got, err := s.ListRevokedCerts(ctx)
+	admin.NotAfter = previous.NotAfter
+	if err != nil || len(got) != 1 || !cmp.Equal(admin, got[0]) {
+		t.Fatalf("retained admin record = %+v, %v, want %+v", got, err, admin)
 	}
 }

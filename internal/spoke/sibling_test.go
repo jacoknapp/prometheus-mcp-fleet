@@ -392,9 +392,9 @@ func TestRenewLoopAdoptsWhenTheSiblingWinsTheWriteRace(t *testing.T) {
 		id := f.spoke.currentIdentity()
 		return id != nil && id.Leaf.SerialNumber.Cmp(winner.Leaf.SerialNumber) == 0
 	})
-	if !f.logs.has("adopted the certificate already stored by another pod") {
-		t.Error("adopting after a lost write was not logged")
-	}
+	eventually(t, "the adoption to be logged", func() bool {
+		return f.logs.has("adopted the certificate already stored by another pod")
+	})
 	if f.spoke.identityUnpersisted.Load() {
 		t.Error("marked unpersisted even though the adopted certificate is the stored one")
 	}
@@ -441,7 +441,7 @@ func TestDialLoopRedialsRedundantTunnelsPromptly(t *testing.T) {
 	cov := newCoverage(true)
 	// Pre-cover the only replica this hub can ever answer as, so every
 	// connection the loop makes is a duplicate.
-	cov.join("hub-test-0", 2)
+	cov.join("hub-test-0", 2, s.currentIdentity().Leaf.SerialNumber.Text(16))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -482,7 +482,7 @@ func TestDialLoopStopsWhileWaitingToRedialARedundantTunnel(t *testing.T) {
 	s.timing.dialStagger = time.Millisecond
 
 	cov := newCoverage(true)
-	cov.join("hub-test-0", 2)
+	cov.join("hub-test-0", 2, s.currentIdentity().Leaf.SerialNumber.Text(16))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -667,6 +667,48 @@ func TestExpiredCertificateRecoveryToleratesAnUnwritableStore(t *testing.T) {
 	}
 	if !f.logs.has("could not persist the renewed identity") {
 		t.Error("the failed write was not reported; a silent one repeats every restart")
+	}
+}
+
+// A one-use enrollment token can be gone by the time an identity write
+// fails. A successful retry must leave enough on disk for a fresh process.
+func TestStartupIdentityWriteRecoversBeforeRestart(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"enrollment", "expired certificate renewal"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			f := newRenewFixture(t)
+			if mode == "enrollment" {
+				f.spoke.cfg.EnrollmentTokenFile = writeFile(t, t.TempDir(), "token", "pmf_enr_token")
+				f.store.loadErrOnce = ErrNoIdentity
+			} else {
+				start := f.clock.Now().Add(-15 * 24 * time.Hour)
+				expired := f.hub.ca.identityOver(t, "prod-eu-1", start, start.Add(14*24*time.Hour))
+				f.store.key, f.store.cert, f.store.ca = expired.KeyPEM, expired.CertPEM, expired.CABundle
+			}
+			f.store.saveErr = errors.New("temporary write failure")
+			if err := f.spoke.establishIdentity(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			issued := f.spoke.currentIdentity()
+			f.store.saveErr = nil
+			stop := f.run(t)
+			t.Cleanup(stop)
+			eventually(t, "the issued identity to be persisted", func() bool {
+				_, cert, _, err := f.store.Load(t.Context())
+				return err == nil && bytes.Equal(cert, issued.CertPEM)
+			})
+			restarted, _ := newTestSpoke(t, f.clock, &config.Spoke{ClusterID: "prod-eu-1"})
+			restarted.store = f.store
+			if err := restarted.establishIdentity(t.Context()); err != nil {
+				t.Fatalf("restart from storage with no enrollment token: %v", err)
+			}
+			got := restarted.currentIdentity()
+			if !bytes.Equal(got.KeyPEM, issued.KeyPEM) || !bytes.Equal(got.CertPEM, issued.CertPEM) ||
+				!bytes.Equal(got.CABundle, issued.CABundle) {
+				t.Fatal("restart loaded a different identity")
+			}
+		})
 	}
 }
 

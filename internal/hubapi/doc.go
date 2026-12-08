@@ -49,17 +49,17 @@
 //
 // # Revocation is enforced, not only recorded
 //
-// Adding a serial to the revocation list stops the next tunnel handshake. It
-// does nothing to the tunnel that serial already holds, which during a
-// compromise is the only one that matters, so this package closes it too.
+// Both routine renewal confirmation and administrator revocation refuse
+// subsequent tunnel handshakes with the old certificate. An administrator
+// revocation closes every session using that certificate immediately and
+// records [EventSessionRevoked]. Routine confirmation removes those sessions
+// from new routing, allows admitted work to finish, and records
+// [EventSessionRetired]. An administrator can revoke a superseded serial to
+// interrupt any remaining drain.
 //
-// POST /admin/v1/certs/{serial}/revoke closes the sessions that certificate
-// admitted on the replica serving the request ([Options.Sessions]), and
-// [RevocationEnforcer] closes them on every other replica: a session is pinned
-// to the hub that accepted it, there is no hub-to-hub forwarding, and the
-// revocation list is the only thing the replicas share. Both record
-// [EventSessionRevoked], which is the audit evidence that a spoke was
-// disconnected rather than merely listed.
+// [Options.Sessions] makes the change on the replica serving the request.
+// [RevocationEnforcer] applies the same policy on peers after they refresh
+// the shared revocation list.
 //
 // The enforcer is the one thing here that is not an HTTP handler. It lives in
 // this package because what it enforces is a credential lifecycle decision

@@ -132,6 +132,10 @@ type hub struct {
 	// revocationRefresh re-reads the revocation list; the enforcer ticks it
 	// so an idle replica's list and staleness gauge stay current.
 	revocationRefresh func(ctx context.Context)
+	// lookupRevocation reads only the local cache, including if it is stale.
+	lookupRevocation func(serial string) (store.RevokedCert, bool)
+	// recordRevocation publishes a committed revocation to the local cache.
+	recordRevocation func(store.RevokedCert) store.RevokedCert
 	// revocationInterval overrides the enforcer's sweep interval. Zero, the
 	// only production value, means [hubapi.DefaultRevocationInterval]; tests
 	// set it to sweep faster and to drive the constructor's validation.
@@ -191,6 +195,18 @@ func (h *hub) run(ctx context.Context) error {
 		return err
 	}
 
+	// Listener shutdowns run first, then pending credential last-use writes,
+	// then the store closes. This also covers failures during listener startup.
+	defer h.verifier.Close()
+
+	// Wire the tunnel and its shared revocation cache before starting the
+	// admin and public listeners that use it.
+	tunnelServer, err := h.newTunnelServer(ctx)
+	if err != nil {
+		return err
+	}
+	h.tunnel = tunnelServer
+
 	admin, err := h.startAdmin(ctx)
 	if err != nil {
 		return err
@@ -199,12 +215,6 @@ func (h *hub) run(ctx context.Context) error {
 	// their own deadline from ShutdownGrace rather than inheriting a dead one.
 	//nolint:contextcheck // deliberate: the parent context is already cancelled by the time this runs.
 	defer h.shutdown(admin, "admin")
-
-	// The tunnel is a route on the MCP listener now, so it has to exist before
-	// that listener is built rather than after it.
-	if h.tunnel, err = h.newTunnelServer(ctx); err != nil {
-		return err
-	}
 
 	public, err := h.startPublic(ctx)
 	if err != nil {
@@ -224,12 +234,12 @@ func (h *hub) run(ctx context.Context) error {
 	// about what is revoked, and it starts before the tunnel is served so a
 	// revoked spoke cannot reconnect into a window with no enforcement.
 	enforcer, err := hubapi.NewRevocationEnforcer(hubapi.RevocationEnforcerOptions{
-		Sessions:  h.registry,
-		IsRevoked: h.isRevoked,
-		Refresh:   h.revocationRefresh,
-		Interval:  h.revocationInterval,
-		Logger:    h.logger,
-		Metrics:   h.metrics,
+		Sessions: h.registry,
+		Lookup:   h.lookupRevocation,
+		Refresh:  h.revocationRefresh,
+		Interval: h.revocationInterval,
+		Logger:   h.logger,
+		Metrics:  h.metrics,
 	})
 	if err != nil {
 		return fmt.Errorf("configure the revocation enforcer: %w", err)
@@ -378,6 +388,16 @@ func (h *hub) buildRequestPath() error {
 		// Labels an operator put on the enrollment token outrank anything the
 		// spoke says about itself; see registry.Options.AuthoritativeLabels.
 		AuthoritativeLabels: h.enrollmentLabels,
+		// The handshake already checked the denylist. Check it again under
+		// the registry lock so a concurrent revocation cannot miss a session
+		// registering after the handshake finishes.
+		IsRevoked: func(serial string) bool {
+			if h.lookupRevocation == nil {
+				return false
+			}
+			_, revoked := h.lookupRevocation(serial)
+			return revoked
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("configure the registry: %w", err)
@@ -410,9 +430,9 @@ func (h *hub) apiOptions() hubapi.Options {
 	return hubapi.Options{
 		Store:  h.store,
 		Hasher: h.hasher,
-		// Lets a revocation disconnect a live session, not just refuse the
-		// next handshake.
+		// Applies a committed revocation to live sessions on this replica.
 		Sessions:      h.registry,
+		OnCertRevoked: h.recordRevocation,
 		CA:            h.authority,
 		Verifier:      h.verifier,
 		Logger:        h.logger,
@@ -641,7 +661,6 @@ func (h *hub) drain(listener tunnel.Listener) {
 	if err := listener.Shutdown(ctx); err != nil {
 		h.logger.Warn("tunnel listener did not shut down cleanly", "error", err)
 	}
-	h.verifier.Close()
 }
 
 // shutdown stops one HTTP server within the configured grace.

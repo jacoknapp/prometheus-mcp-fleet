@@ -56,8 +56,8 @@ type ClientConfig struct {
 	HTTPClient *http.Client
 	// Keepalive configures the spoke's HTTP/2 ping enforcement policy.
 	Keepalive grpctun.KeepaliveParams
-	// Generation is the spoke process start time in Unix nanoseconds, which is
-	// how the hub resolves reconnect races.
+	// Generation starts at the spoke process start time in Unix nanoseconds.
+	// The spoke advances it when publishing a replacement credential.
 	Generation int64
 
 	// InstanceID distinguishes this spoke pod from its siblings in the same
@@ -74,6 +74,11 @@ type ClientConfig struct {
 	// every replica because a tunnel terminates on exactly one and the hub does
 	// not forward between them. Optional.
 	OnConnected func(HubInfo)
+
+	// OnRegistered runs once, after this hub has made the tunnel routable.
+	// Older hubs never send this event. Dial calls it synchronously on the
+	// serving goroutine, and it must return promptly.
+	OnRegistered func(HubInfo)
 }
 
 // HubInfo is what a spoke learns about the hub replica that accepted it.
@@ -86,6 +91,9 @@ type HubInfo struct {
 	// keeps one tunnel per configured endpoint, which is what it did before
 	// this existed.
 	Replicas int
+	// RegistrationAck reports support for post-registration notification and
+	// overlapping credential replacements, even if no callback was requested.
+	RegistrationAck bool
 }
 
 // Dial connects to one hub endpoint, proves this spoke's identity, and then
@@ -119,9 +127,21 @@ func Dial(ctx context.Context, cfg ClientConfig, h tunnel.Handler) error {
 	dialCtx, cancelDial := context.WithTimeout(ctx, dialTimeout)
 	defer cancelDial()
 
+	// Older hubs ignore the hint. At a full modern hub it allows the peer to
+	// prove it holds the signed successor of an existing connection.
+	headers := make(http.Header)
+	leaf := cfg.Certificate.Leaf
+	if leaf == nil {
+		leaf, _ = x509.ParseCertificate(cfg.Certificate.Certificate[0])
+	}
+	if _, _, renewed := certproof.RenewalPredecessor(leaf); renewed {
+		headers.Set(renewalHeader, "1")
+	}
+
 	//nolint:bodyclose // websocket.Dial owns resp: on success the body is hijacked into the connection, and on failure the library has already closed it.
 	ws, resp, err := websocket.Dial(dialCtx, target, &websocket.DialOptions{
 		HTTPClient:      httpClient,
+		HTTPHeader:      headers,
 		Subprotocols:    []string{Subprotocol},
 		CompressionMode: websocket.CompressionDisabled,
 	})
@@ -155,11 +175,23 @@ func Dial(ctx context.Context, cfg ClientConfig, h tunnel.Handler) error {
 		cfg.OnConnected(hub)
 	}
 
+	// OnConnected may reject a duplicate or an older hub before its reverse
+	// gRPC session could displace the working route.
+	if err := ctx.Err(); err != nil {
+		_ = ws.CloseNow()
+		return dialErr(cfg.URL, grpctun.ReasonContextCancelled, err)
+	}
+	var registered func()
+	if cfg.OnRegistered != nil && hub.RegistrationAck {
+		registered = func() { cfg.OnRegistered(hub) }
+	}
+
 	return grpctun.ServeConn(ctx, conn, grpctun.DialerConfig{
-		Endpoint:   cfg.URL,
-		Logger:     log,
-		Generation: cfg.Generation,
-		Keepalive:  cfg.Keepalive,
+		Endpoint:     cfg.URL,
+		OnRegistered: registered,
+		Logger:       log,
+		Generation:   cfg.Generation,
+		Keepalive:    cfg.Keepalive,
 	}, h)
 }
 
@@ -193,6 +225,7 @@ func clientHandshake(conn net.Conn, cfg ClientConfig, signer crypto.Signer) (hi 
 		ClusterID:       cfg.ClusterID,
 		AgentVersion:    cfg.AgentVersion,
 		InstanceID:      cfg.InstanceID,
+		RegistrationAck: cfg.OnRegistered != nil,
 		ProtocolVersion: ProtocolVersion,
 	}
 	if err := writeMessage(conn, auth); err != nil {
@@ -216,7 +249,7 @@ func clientHandshake(conn net.Conn, cfg ClientConfig, signer crypto.Signer) (hi 
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return HubInfo{}, fmt.Errorf("%w: clear handshake deadline: %w", ErrHandshakeFailed, err)
 	}
-	return HubInfo{ServerID: hello.ServerID, Replicas: hello.Replicas}, nil
+	return HubInfo{ServerID: hello.ServerID, Replicas: hello.Replicas, RegistrationAck: accept.RegistrationAck}, nil
 }
 
 // NormalizeEndpoint turns an operator-supplied hub endpoint into the WebSocket
