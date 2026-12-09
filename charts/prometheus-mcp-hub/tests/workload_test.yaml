@@ -244,4 +244,4 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: ghcr.io/jacoknapp/prometheus-mcp-fleet/hub:0.10.7
+          value: ghcr.io/jacoknapp/prometheus-mcp-fleet/hub:0.10.8
