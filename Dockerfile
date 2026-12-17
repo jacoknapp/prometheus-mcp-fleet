@@ -3,10 +3,8 @@
 #
 # One Dockerfile builds both components. Select with --build-arg COMPONENT=hub|spoke.
 #
-# The build is static (CGO_ENABLED=0) and reproducible: -trimpath removes local
-# paths and SOURCE_DATE_EPOCH pins the embedded build date, so rebuilding the
-# same commit on fresh base images produces byte-identical binaries. That is
-# what makes the weekly CVE rebuild verifiable rather than a leap of faith.
+# Identical source, compiler, modules and source date yield reproducible
+# binaries. The weekly workflow records its updated inputs separately.
 
 # ---- build -----------------------------------------------------------------
 FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS build

@@ -3,13 +3,9 @@
 #
 # Weekly CVE rebuild.
 #
-# Takes the latest published release tag, rebuilds BOTH images from that exact,
-# unchanged source onto a freshly resolved, signature-verified runtime base, and publishes the result as
-# `X.Y.Z-build.N`. The Go source does not change, the base layer does; that is
-# the whole point. SOURCE_DATE_EPOCH is still the original tag's commit time, so
-# the compiled binary inside the new image is byte-identical to the one in
-# `X.Y.Z` and the only delta a consumer sees is the base layer. That is what
-# makes "we only patched the OS" a checkable claim rather than a promise.
+# Keep the release source and date. Freeze a current Go builder, refreshed
+# module files and a verified distroless runtime once for tests and both images.
+# The new binaries and SBOMs belong to the numbered rebuild only.
 #
 # A tested and signed rebuild of the current release also advances latest.
 # The charts continue to pin the original release digests.
@@ -47,7 +43,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RUNTIME_BASE: gcr.io/distroless/static-debian12:nonroot
+  RUNTIME_BASE: gcr.io/distroless/static:nonroot
   IMAGE_NAMESPACE: ghcr.io/${{ github.repository }}
   # QEMU emulator image, pinned by digest and pre-pulled with backoff before
   # setup-qemu-action runs. See the pre-pull step for why.
@@ -71,6 +67,9 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       source_date_epoch: ${{ steps.plan.outputs.source_date_epoch }}
       build_tag: ${{ steps.plan.outputs.build_tag }}
+      compiler: ${{ steps.refresh.outputs.compiler }}
+      builder: ${{ steps.refresh.outputs.builder }}
+      modules: ${{ steps.refresh.outputs.modules }}
       runtime_digest: ${{ steps.runtime.outputs.digest }}
     steps:
       # See the note in release.yml about tuning these allow-lists: a blocked
@@ -81,6 +80,11 @@ jobs:
         with:
           egress-policy: block
           allowed-endpoints: >
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            mirror.gcr.io:443
+            proxy.golang.org:443
+            sum.golang.org:443
             api.github.com:443
             gcr.io:443
             rekor.sigstore.dev:443
@@ -196,6 +200,47 @@ jobs:
             echo "A verified rebuild of the current stable release also updates latest."
           } >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Resolve compiler and compatible modules for the release
+        id: refresh
+        env:
+          SOURCE_COMMIT: ${{ steps.plan.outputs.commit }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect mirror.gcr.io/library/golang:latest --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          builder="mirror.gcr.io/library/golang@$digest"
+          docker pull "$builder"
+          compiler=$(docker run --rm --network none "$builder" go env GOVERSION)
+          [[ "$compiler" =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p "$RUNNER_TEMP/candidate"
+          git archive "$SOURCE_COMMIT" | tar -x -C "$RUNNER_TEMP/candidate"
+          cd "$RUNNER_TEMP/candidate"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOPATH=/tmp/go \
+            -e GOTOOLCHAIN=local -v "$PWD:/src" -w /src "$builder" bash -euc '
+              # Later SDK minors changed structured error results used by this release.
+              sdk=$(go list -m -f "{{.Version}}" github.com/modelcontextprotocol/go-sdk)
+              if [[ "$sdk" == v1.7.* ]]; then
+                go get -u -t ./... github.com/modelcontextprotocol/go-sdk@v1.7
+              else
+                go get -u -t ./...
+              fi
+              go mod tidy
+              go mod verify
+            '
+          modules=$(sha256sum go.mod go.sum | sha256sum | cut -d" " -f1)
+          printf 'builder=%s\ncompiler=%s\nmodules=%s\n' "$builder" "${compiler#go}" "$modules" >> "$GITHUB_OUTPUT"
+          printf 'Builder %s (%s), module files %s\n' "$builder" "$compiler" "$modules" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Share exact module files with the source checks and both scans
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: weekly-modules
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/candidate/go.mod
+            ${{ runner.temp }}/candidate/go.sum
+
   # ---------------------------------------------------------------------------
   # Both scan legs must pass before either publish leg starts.
   # ---------------------------------------------------------------------------
@@ -204,6 +249,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       revision: ${{ needs.plan.outputs.commit }}
+      compiler: ${{ needs.plan.outputs.compiler }}
+      modules: ${{ needs.plan.outputs.modules }}
 
   verify-charts:
     needs: [plan]
@@ -267,21 +314,30 @@ jobs:
           path: source
           persist-credentials: false
 
-      # Rewrite only the runtime FROM in a copy, so prior release tags still
-      # work and the Go builder/source remain exactly as tagged.
-      - name: Pin the verified runtime in the release Dockerfile
+      - name: Download tested module files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: weekly-modules
+          path: source
+
+      - name: Pin tested build inputs in a temporary Dockerfile
         working-directory: source
         env:
           RUNTIME_DIGEST: ${{ needs.plan.outputs.runtime_digest }}
+          BUILDER: ${{ needs.plan.outputs.builder }}
+          MODULES: ${{ needs.plan.outputs.modules }}
         run: |
           set -euo pipefail
-          [[ "${RUNTIME_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          pattern='^FROM gcr\.io/distroless/static-debian12:nonroot@sha256:[0-9a-f]{64}$'
-          if [ "$(grep -Ec "${pattern}" Dockerfile)" != 1 ]; then
-            echo "::error::expected exactly one supported pinned runtime FROM in the released Dockerfile"
-            exit 1
-          fi
-          sed -E "s|${pattern}|FROM ${RUNTIME_BASE}@${RUNTIME_DIGEST}|" Dockerfile > "${RUNNER_TEMP}/weekly.Dockerfile"
+          test "$MODULES" = "$(sha256sum go.mod go.sum | sha256sum | cut -d' ' -f1)"
+          [[ "$RUNTIME_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$BUILDER" =~ ^mirror\.gcr\.io/library/golang@sha256:[0-9a-f]{64}$ ]]
+          runtime='^FROM gcr\.io/distroless/static(-debian[0-9]+)?:nonroot@sha256:[0-9a-f]{64}$'
+          builder='^FROM mirror\.gcr\.io/library/golang:[^ ]+@sha256:[0-9a-f]{64} AS build$'
+          test "$(grep -Ec "$runtime" Dockerfile)" = 1
+          test "$(grep -Ec "$builder" Dockerfile)" = 1
+          sed -E -e "s|$runtime|FROM $RUNTIME_BASE@$RUNTIME_DIGEST|" \
+            -e "s|$builder|FROM --platform=\$BUILDPLATFORM $BUILDER AS build\\nENV GOTOOLCHAIN=local|" \
+            Dockerfile > "$RUNNER_TEMP/weekly.Dockerfile"
 
       # Mirror both binfmt and BuildKit by digest, as in the release build.
       - name: Pre-pull binfmt (retry on registry flake)
@@ -334,6 +390,8 @@ jobs:
             org.opencontainers.image.version=${{ needs.plan.outputs.build_tag }}
             org.opencontainers.image.revision=${{ needs.plan.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            io.prometheus-mcp-fleet.modules.sha256=${{ needs.plan.outputs.modules }}
+            io.prometheus-mcp-fleet.go.version=${{ needs.plan.outputs.compiler }}
             org.opencontainers.image.base.name=${{ env.RUNTIME_BASE }}
             org.opencontainers.image.base.digest=${{ needs.plan.outputs.runtime_digest }}
           build-args: |
@@ -397,11 +455,7 @@ jobs:
           report="$RUNNER_TEMP/trivy-combined.json"
           jq -s '{Results: [.[].Results[]]}' "trivy-${COMPONENT}-amd64.json" "trivy-${COMPONENT}-arm64.json" > "$report"
 
-          # Split by where the fix has to happen. A finding in the compiled Go
-          # binary (Go stdlib or a module) cannot be rebuilt away: this
-          # workflow recompiles the release tag's unchanged source with the
-          # same toolchain on purpose. Only a new release fixes it. Anything
-          # else lives in the base layer, which is what a rebuild refreshes.
+          # Keep Go findings and runtime findings separate in the report.
           # shellcheck disable=SC2016 # $go is a jq variable, not a shell one
           fixable_q='
             [ .Results[]? | select((.Type == "gobinary") == $go) | .Vulnerabilities[]?
@@ -437,7 +491,7 @@ jobs:
 
           failed=0
           if [ -n "${fixable_go}" ]; then
-            echo "::error::${COMPONENT}: the compiled binary carries fixable HIGH/CRITICAL vulnerabilities in Go or a Go module. A rebuild cannot fix these; bump the Go toolchain or module on main and cut a release."
+            echo "::error::${COMPONENT}: the compiled binary carries fixable HIGH/CRITICAL vulnerabilities in Go or a Go module. The updated build still needs a compiler or module fix."
             printf '%s\n' "${fixable_go}"
             failed=1
           fi

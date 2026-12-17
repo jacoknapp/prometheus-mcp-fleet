@@ -294,10 +294,12 @@ make images                       # both, locally
 make image-hub VERSION=dev
 ```
 
-Builds are static (`CGO_ENABLED=0`), `-trimpath`, and reproducible:
-`SOURCE_DATE_EPOCH` comes from the tag's commit time, so rebuilding the same
-commit on fresh base images produces byte-identical binaries. That is what makes
-the weekly CVE rebuild verifiable rather than a leap of faith.
+Builds use static binaries, trimmed paths and the tag's commit time. Weekly
+builds keep that date and the release source, refresh the compiler and Go
+modules, and verify the current distroless runtime signature. The run records
+the builder digest and a checksum of the shared module files. Releases on the
+MCP SDK 1.7 line track its patch updates until the structured error protocol
+is migrated. Every check and both images use the same dependency selection.
 
 Base images are digest-pinned. Renovate bumps them; do not replace a digest with
 a tag.

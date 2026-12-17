@@ -14,6 +14,12 @@ on:
       revision:
         required: true
         type: string
+      compiler:
+        type: string
+        default: ""
+      modules:
+        type: string
+        default: ""
   pull_request:
   push:
     branches: [main]
@@ -32,7 +38,7 @@ env:
   # The toolchain the project targets. go.mod's `go` directive is the minimum
   # supported language version, not the build toolchain, so it is deliberately
   # not used here.
-  GO_VERSION: "1.27.x"
+  GO_VERSION: ${{ inputs.compiler || '1.27.x' }}
   # renovate: datasource=github-releases depName=golangci/golangci-lint
   GOLANGCI_LINT_VERSION: "v2.15.0"
   # Repo-wide statement coverage floor, in percent. Enforced by the `test` job.
@@ -57,6 +63,23 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+
+      - &weekly_modules
+        name: Download weekly module files
+        if: inputs.modules != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: weekly-modules
+          path: .
+      - &verify_modules
+        name: Verify the module inputs and establish the tidy baseline
+        if: inputs.modules != ''
+        env:
+          MODULES: ${{ inputs.modules }}
+        run: |
+          set -euo pipefail
+          test "$MODULES" = "$(sha256sum go.mod go.sum | sha256sum | cut -d' ' -f1)"
+          git add -- go.mod go.sum
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -99,6 +122,9 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+
+      - *weekly_modules
+      - *verify_modules
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -203,6 +229,9 @@ jobs:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
+      - *weekly_modules
+      - *verify_modules
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -232,6 +261,9 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+
+      - *weekly_modules
+      - *verify_modules
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -293,6 +325,9 @@ jobs:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
+      - *weekly_modules
+      - *verify_modules
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -332,6 +367,9 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+
+      - *weekly_modules
+      - *verify_modules
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -389,6 +427,9 @@ jobs:
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
+
+      - *weekly_modules
+      - *verify_modules
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
