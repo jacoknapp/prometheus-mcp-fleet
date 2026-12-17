@@ -23,6 +23,11 @@
 name: chart
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
   # chart-required is intended for branch protection. Filtering the workflow
   # would leave that check pending on pull requests without chart changes.
   pull_request:
@@ -60,6 +65,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       # `make helm-lint` loops over each chart's ci/ directory. An empty loop is
@@ -138,6 +144,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       # Installs Helm and the helm-unittest plugin, then runs the suites in
@@ -180,6 +187,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm
@@ -249,6 +257,7 @@ jobs:
         with:
           # ct diffs against the target branch to find changed charts.
           fetch-depth: 0
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Helm
@@ -287,6 +296,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       # Verify only: `git-push` stays false so this job never needs write

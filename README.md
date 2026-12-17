@@ -322,10 +322,10 @@ Full threat model: [docs/security.md](docs/security.md). Reporting:
 ## Operating a fleet
 
 - **Updating is yours to drive.** The charts do not ship an in-cluster updater.
-  A release publishes `X.Y.Z`, `X.Y` and `latest`; the weekly CVE rebuild
-  publishes `X.Y.Z-build.N` and moves nothing. There is no `stable` tag and no
-  promotion step — every image is signed with SLSA provenance, and nothing in
-  the cluster acts on any of it by itself. Point your existing delivery
+  A release publishes `X.Y.Z`, `X.Y` and `latest`. The weekly rebuild publishes
+  `X.Y.Z-build.N` and advances `latest` for the current release after the source
+  and chart checks, image scans and signing pass. Numbered releases and chart
+  digest pins keep their original images. Point your existing delivery
   mechanism at the digest you want. An unattended rollout across a hundred
   production clusters is a fleet-wide outage delivery mechanism, and the hub is
   the single point of failure for every agent.

@@ -11,8 +11,8 @@
 #   3. both Helm charts packaged and pushed as OCI artifacts, then cosign-signed
 #
 # Image tags: the immutable `X.Y.Z`, plus `X.Y` and `latest` for a
-# non-prerelease. `latest` is the newest release and nothing else: the weekly
-# CVE rebuild publishes `X.Y.Z-build.N` and leaves it alone. There is no
+# non-prerelease. Weekly refreshes can advance `latest` for that release.
+# The charts pin their signed release digests. There is no
 # `stable` tag. Release tags are attached once both digests are signed. A
 # consumer who wants a vetted digest pins one, which is why the charts pin the
 # release's image digests rather than any tag.
@@ -250,6 +250,18 @@ jobs:
   # Multi-arch images. One matrix leg per component, both off the single root
   # Dockerfile via --build-arg COMPONENT.
   # ---------------------------------------------------------------------------
+  verify-source:
+    needs: [meta]
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.meta.outputs.commit }}
+
+  verify-charts:
+    needs: [meta]
+    uses: ./.github/workflows/chart.yml
+    with:
+      revision: ${{ needs.meta.outputs.commit }}
+
   scan:
     name: build and scan ${{ matrix.component }}
     needs: [meta]
@@ -410,7 +422,7 @@ jobs:
 
   images:
     name: image ${{ matrix.component }}
-    needs: [meta, scan]
+    needs: [meta, scan, verify-source, verify-charts]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

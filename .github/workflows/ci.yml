@@ -9,6 +9,11 @@
 name: ci
 
 on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
   pull_request:
   push:
     branches: [main]
@@ -50,6 +55,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -91,6 +97,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -193,6 +200,7 @@ jobs:
           # `make build` stamps VERSION from `git describe`; without the tag
           # history that silently degrades to "dev".
           fetch-depth: 0
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -222,6 +230,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -250,6 +259,7 @@ jobs:
         with:
           # `buf breaking --against '.git#branch=origin/main'` needs the main ref.
           fetch-depth: 0
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       # lint + format + breaking-vs-main in one action. `pr_comment` is off so
@@ -280,6 +290,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -319,6 +330,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go
@@ -375,6 +387,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
       - name: Set up Go

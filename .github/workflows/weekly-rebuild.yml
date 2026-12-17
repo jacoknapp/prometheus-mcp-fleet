@@ -11,10 +11,8 @@
 # `X.Y.Z` and the only delta a consumer sees is the base layer. That is what
 # makes "we only patched the OS" a checkable claim rather than a promise.
 #
-# It publishes a new tag and moves nothing: `latest` and `X.Y` stay on the
-# release they were cut from. A rebuild that quietly reached 100 clusters would
-# be exactly the fleet-wide outage delivery mechanism this design exists to
-# prevent; an operator takes a `-build.N` digest on purpose or not at all.
+# A tested and signed rebuild of the current release also advances latest.
+# The charts continue to pin the original release digests.
 #
 # Vulnerability handling:
 #   * A HIGH/CRITICAL finding that HAS an upstream fix means the rebuild did not
@@ -195,12 +193,24 @@ jobs:
             echo "| SOURCE_DATE_EPOCH | \`${epoch}\` (unchanged from the original release) |"
             echo "| publishing as | \`${build_tag}\` |"
             echo
-            echo "\`latest\` and the release's own tags are **not** moved by this workflow; only \`${build_tag}\` is published."
+            echo "A verified rebuild of the current stable release also updates latest."
           } >> "${GITHUB_STEP_SUMMARY}"
 
   # ---------------------------------------------------------------------------
   # Both scan legs must pass before either publish leg starts.
   # ---------------------------------------------------------------------------
+  verify-source:
+    needs: [plan]
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.plan.outputs.commit }}
+
+  verify-charts:
+    needs: [plan]
+    uses: ./.github/workflows/chart.yml
+    with:
+      revision: ${{ needs.plan.outputs.commit }}
+
   scan:
     name: scan ${{ matrix.component }}
     needs: [plan]
@@ -465,7 +475,7 @@ jobs:
 
   publish:
     name: publish ${{ matrix.component }}
-    needs: [plan, scan]
+    needs: [plan, scan, verify-source, verify-charts]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -558,6 +568,9 @@ jobs:
 
   tags:
     name: tag signed images
+    concurrency:
+      group: release-image-tags
+      cancel-in-progress: false
     needs: [plan, publish]
     runs-on: ubuntu-24.04
     permissions:
@@ -588,8 +601,16 @@ jobs:
         env:
           NAMESPACE: ghcr.io/${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.build_tag }}
-          CHANNELS: "false"
-        run: hack/tag-release-images.sh "$NAMESPACE" "$VERSION" digests "$CHANNELS"
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          channels=false
+          current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$SOURCE_TAG" == "$current" && "$GITHUB_REF" == refs/heads/main ]]; then
+            channels=refresh
+          fi
+          hack/tag-release-images.sh "$NAMESPACE" "$VERSION" digests "$channels"
 
   # ---------------------------------------------------------------------------
   # Track unfixable CVEs in a single, continuously updated issue.

@@ -7,12 +7,21 @@ set -euo pipefail
 namespace=${1:?repository namespace}
 version=${2:?full version or rebuild tag}
 digests=${3:?downloaded digest artifact directory}
-channels=${4:?true for a stable release, false for a prerelease or rebuild}
-[[ "$channels" == true || "$channels" == false ]]
+channels=${4:?true for stable, refresh for a current rebuild, false for immutable only}
+[[ "$channels" == true || "$channels" == false || "$channels" == refresh ]]
 [[ $# == 4 || ($# == 5 && "$5" == --check-only) ]]
-if [[ "$channels" == true ]]; then
+if [[ "$channels" == refresh ]]; then
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-build\.[1-9][0-9]*$ ]]
+elif [[ "$channels" == true ]]; then
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 fi
+version_key() {
+  if [[ "$1" == *-build.* ]]; then
+    echo "${1/-build./.}"
+  else
+    echo "$1.0"
+  fi
+}
 declare -A approved
 lookup=$(mktemp -d)
 trap 'rm -rf "$lookup"' EXIT
@@ -46,6 +55,8 @@ for component in hub spoke; do
   publish_tags=("$version")
   if [[ "$channels" == true ]]; then
     publish_tags+=("${version%.*}" latest)
+  elif [[ "$channels" == refresh ]]; then
+    publish_tags+=(latest)
   fi
   for tag in "${publish_tags[@]}"; do
     existing=$(remote_digest "$image:$tag")
@@ -54,9 +65,12 @@ for component in hub spoke; do
       if [[ "$tag" == "$version" ]]; then echo "::error::$image:$tag changed during promotion"; exit 1; fi
       # A retry of an older release may follow a newer signed release.
       previous=$(skopeo --override-os linux --override-arch amd64 inspect --config "docker://$image@$existing" |
-        jq -er '.config.Labels["org.opencontainers.image.version"] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))')
-      newest=$(printf '%s\n' "$previous" "$version" | sort -V | tail -1)
-      if [[ "$newest" != "$version" ]]; then continue; fi
+        jq -er '.config.Labels["org.opencontainers.image.version"]')
+      # Treat an original release as build zero, then compare numeric fields.
+      [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-build\.[1-9][0-9]*)?$ ]]
+      prior=$(version_key "$previous")
+      next=$(version_key "$version")
+      if [[ "$(printf '%s\n' "$prior" "$next" | sort -V | tail -1)" != "$next" ]]; then continue; fi
     fi
     skopeo copy --all --preserve-digests "docker://$image@$digest" "docker://$image:$tag"
     [[ "$(remote_digest "$image:$tag")" == "$digest" ]]
