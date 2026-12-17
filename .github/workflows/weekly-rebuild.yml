@@ -79,7 +79,9 @@ jobs:
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: block
+          # Resolve the artifact endpoint before the first runner status update.
           allowed-endpoints: >
+            results-receiver.actions.githubusercontent.com:443
             *.actions.githubusercontent.com:443
             *.blob.core.windows.net:443
             mirror.gcr.io:443
@@ -277,7 +279,9 @@ jobs:
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: block
+          # Resolve the artifact endpoint before the first runner status update.
           allowed-endpoints: >
+            results-receiver.actions.githubusercontent.com:443
             *.actions.githubusercontent.com:443
             api.github.com:443
             *.blob.core.windows.net:443
@@ -625,7 +629,7 @@ jobs:
     concurrency:
       group: release-image-tags
       cancel-in-progress: false
-    needs: [plan, publish]
+    needs: [plan, publish, cve-issue]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -682,7 +686,9 @@ jobs:
         uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
         with:
           egress-policy: block
+          # Resolve the artifact endpoint before the first runner status update.
           allowed-endpoints: >
+            results-receiver.actions.githubusercontent.com:443
             api.github.com:443
             *.blob.core.windows.net:443
             github.com:443
@@ -697,11 +703,12 @@ jobs:
         with:
           pattern: scan-reports-*
           path: reports
-        continue-on-error: true
+        continue-on-error: ${{ needs.scan.result != 'success' }}
 
       - name: Build the report body
         id: body
         env:
+          SCANS: ${{ needs.scan.result }}
           BUILD_TAG: ${{ needs.plan.outputs.build_tag }}
           SOURCE_TAG: ${{ needs.plan.outputs.tag }}
         run: |
@@ -709,7 +716,11 @@ jobs:
           findings=""
           for component in hub spoke; do
             f="reports/scan-reports-${component}/unfixable-${component}.tsv"
-            if [ -s "${f}" ]; then
+            if [[ "$SCANS" == success && ! -f "$f" ]]; then
+              echo "::error::Missing scan report for $component"
+              exit 1
+            fi
+            if [ -s "$f" ]; then
               findings="${findings}### ${component}"$'\n\n'
               findings="${findings}| CVE | severity | package | installed |"$'\n'
               findings="${findings}| --- | --- | --- | --- |"$'\n'
