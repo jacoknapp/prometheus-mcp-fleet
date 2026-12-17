@@ -20,8 +20,11 @@ name: weekly-rebuild
 
 on:
   schedule:
-    # Monday 06:00 UTC.
+    # Latest stable, then the other published minor aliases on Monday (UTC).
     - cron: "0 6 * * 1"
+    - cron: "0 8 * * 1"
+    - cron: "0 10 * * 1"
+    - cron: "0 12 * * 1"
   workflow_dispatch:
     inputs:
       tag:
@@ -128,11 +131,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
+          SCHEDULE: ${{ github.event.schedule }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
 
           tag="${INPUT_TAG}"
+          case "$SCHEDULE" in
+            "0 8 * * 1") line=0.9 ;;
+            "0 10 * * 1") line=0.8 ;;
+            "0 12 * * 1") line=0.1 ;;
+            *) line="" ;;
+          esac
+          if [[ -n "$line" ]]; then
+            tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+              awk -F. -v line="v$line" 'NF == 3 && $1 "." $2 == line && $3 ~ /^[0-9]+$/' | sort -V | tail -1)
+            [[ -n "$tag" ]] || exit 1
+          fi
           if [ -z "${tag}" ]; then
             tag="$(gh release list --limit 50 --exclude-drafts --exclude-pre-releases \
               --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName' || true)"
@@ -664,11 +680,59 @@ jobs:
         run: |
           set -euo pipefail
           channels=false
+          line="${SOURCE_TAG%.*}"
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            awk -F. -v line="$line" 'NF == 3 && $1 "." $2 == line && $3 ~ /^[0-9]+$/' | sort -V | tail -1)
           current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           if [[ "$SOURCE_TAG" == "$current" && "$GITHUB_REF" == refs/heads/main ]]; then
             channels=refresh
+          elif [[ "$SOURCE_TAG" == "$newest" && "$GITHUB_REF" == refs/heads/main ]]; then
+            channels=minor
           fi
           hack/tag-release-images.sh "$NAMESPACE" "$VERSION" digests "$channels"
+
+  persist-modules:
+    name: Save tested module updates to compatible main
+    needs: [plan, tags]
+    if: github.ref == 'refs/heads/main' && inputs.tag == '' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '0 6 * * 1')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - *harden_rebuild
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: weekly-modules
+          path: ${{ runner.temp }}/tested
+      - name: Preserve changes made since the release
+        env:
+          RELEASE: ${{ needs.plan.outputs.commit }}
+          MODULES: ${{ needs.plan.outputs.modules }}
+          SOURCE_TAG: ${{ needs.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(cd "$RUNNER_TEMP/tested" && sha256sum go.mod go.sum | sha256sum | cut -d' ' -f1)" = "$MODULES"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$SOURCE_TAG"
+          git merge-base --is-ancestor "$RELEASE" HEAD
+          # Repeated weekly updates can build on our own earlier writebacks.
+          edits=$(git log --format='%ae %s' "$RELEASE..HEAD" -- go.mod go.sum)
+          if ! git diff --quiet "$RELEASE" HEAD -- '*.go' go.work go.work.sum ||
+             [[ -n "$edits" && -n "$(grep -Fvx 'ci@users.noreply.github.com Refresh tested Go modules [skip ci]' <<< "$edits" || true)" ]]; then
+            echo "Main has independent Go changes. Keeping them intact."
+            exit 0
+          fi
+          cp "$RUNNER_TEMP/tested/"{go.mod,go.sum} .
+          if ! git diff --quiet -- go.mod go.sum; then
+            test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+            git -c user.name="Dependency updates" -c user.email="ci@users.noreply.github.com" \
+              commit --only -m "Refresh tested Go modules [skip ci]" -- go.mod go.sum
+            git push origin HEAD:refs/heads/main
+          fi
 
   # ---------------------------------------------------------------------------
   # Track unfixable CVEs in a single, continuously updated issue.

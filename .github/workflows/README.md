@@ -222,6 +222,14 @@ a newer version if an older release is retried.
 
 ## Running a CVE rebuild on demand
 
+Monday's 06:00 UTC job updates the current stable minor alias and latest.
+The 08:00, 10:00 and 12:00 UTC jobs rebuild 0.9, 0.8 and 0.1 respectively
+from each line's newest published patch. They can update only their own
+minor alias and new build tag. Add a time slot when a new minor supersedes
+the current stable series. Only the current stable rebuild can carry tested
+module changes back to main, and only while its Go source is still equivalent.
+Manual Go dependency edits take precedence.
+
 Run the [weekly rebuild](weekly-rebuild.yml) with `workflow_dispatch`. Leave
 `tag` empty to select the latest published release and `build_number` empty to
 allocate the next `X.Y.Z-build.N` across both packages. The workflow uses the

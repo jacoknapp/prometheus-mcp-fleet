@@ -7,10 +7,10 @@ set -euo pipefail
 namespace=${1:?repository namespace}
 version=${2:?full version or rebuild tag}
 digests=${3:?downloaded digest artifact directory}
-channels=${4:?true for stable, refresh for a current rebuild, false for immutable only}
-[[ "$channels" == true || "$channels" == false || "$channels" == refresh ]]
+channels=${4:?true for stable, refresh for current, minor for prior lines, false for immutable only}
+[[ "$channels" == true || "$channels" == false || "$channels" == refresh || "$channels" == minor ]]
 [[ $# == 4 || ($# == 5 && "$5" == --check-only) ]]
-if [[ "$channels" == refresh ]]; then
+if [[ "$channels" == refresh || "$channels" == minor ]]; then
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-build\.[1-9][0-9]*$ ]]
 elif [[ "$channels" == true ]]; then
   [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -55,8 +55,10 @@ for component in hub spoke; do
   publish_tags=("$version")
   if [[ "$channels" == true ]]; then
     publish_tags+=("${version%.*}" latest)
-  elif [[ "$channels" == refresh ]]; then
-    publish_tags+=(latest)
+  elif [[ "$channels" == refresh || "$channels" == minor ]]; then
+    release="${version%-build.*}"
+    publish_tags+=("${release%.*}")
+    if [[ "$channels" == refresh ]]; then publish_tags+=(latest); fi
   fi
   for tag in "${publish_tags[@]}"; do
     existing=$(remote_digest "$image:$tag")
