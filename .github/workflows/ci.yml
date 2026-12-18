@@ -289,12 +289,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # `buf breaking --against '.git#branch=origin/main'` needs the main ref.
+          # Older rebuilds need the protocol baseline from release history.
           fetch-depth: 0
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
 
-      # lint + format + breaking-vs-main in one action. `pr_comment` is off so
+      # The Registered RPC was introduced after v0.9.0. Compare earlier
+      # rebuilds with their original published API, never a future interface.
+      - name: Select the compatibility baseline for a weekly rebuild
+        if: inputs.modules != ''
+        id: api
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor HEAD refs/tags/v0.9.0; then
+            git merge-base --is-ancestor refs/tags/v0.1.0 HEAD
+            baseline=$(mktemp -d)
+            git archive refs/tags/v0.1.0 buf.yaml api/proto | tar -x -C "$baseline"
+            echo "baseline=$baseline" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Lint, format and check compatibility in one action. pr_comment is off so
       # this job never needs `pull-requests: write`, which keeps fork PRs
       # unprivileged.
       - name: buf lint, format and breaking-change check
@@ -303,7 +317,7 @@ jobs:
           lint: true
           format: true
           breaking: true
-          breaking_against: "https://github.com/${{ github.repository }}.git#branch=main"
+          breaking_against: ${{ steps.api.outputs.baseline || format('https://github.com/{0}.git#branch=main', github.repository) }}
           push: false
           archive: false
           pr_comment: false
