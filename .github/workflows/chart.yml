@@ -94,16 +94,27 @@ jobs:
       # release.yml refuses to publish a chart whose version is not the tag's.
       # Catching the drift here means it is a red pull request rather than a
       # release that dies halfway through, which is how v0.10.0 ended.
-      - name: Chart version must equal appVersion, in both charts
+      - name: Verify both chart and application versions
+        env:
+          REVISION: ${{ inputs.revision }}
         run: |
           set -euo pipefail
+          # The three immutable releases below predate lockstep versioning.
+          # Check their original pairs only when rebuilding those exact commits.
+          case "$REVISION" in
+            34ad4caa7620eac834d9e42307ffe92511fb5b66) pair=0.2.0/0.1.0 ;;
+            58e8d9c4fce294234dd317e4cbda676decae4fbb) pair=0.3.1/0.8.2 ;;
+            7eca572b1e5b9390bdb38e97cac07d959af35cf0) pair=0.4.0/0.9.0 ;;
+            *) pair="" ;;
+          esac
+          if [[ -n "$pair" ]]; then test "$(git rev-parse HEAD)" = "$REVISION"; fi
           bad=0
           first=""
           for c in ${CHARTS}; do
             ver="$(awk '$1=="version:"{print $2; exit}' "${c}/Chart.yaml")"
             app="$(awk '$1=="appVersion:"{gsub(/"/,"",$2); print $2; exit}' "${c}/Chart.yaml")"
-            if [ "${ver}" != "${app}" ]; then
-              echo "::error file=${c}/Chart.yaml::version ${ver} != appVersion ${app}. The charts version in lockstep with the application."
+            if [[ -z "$ver" || -z "$app" || "$ver/$app" != "${pair:-$app/$app}" ]]; then
+              echo "::error file=${c}/Chart.yaml::Unexpected chart/app pair $ver/$app, expected ${pair:-$app/$app}."
               bad=1
             fi
             if [ -z "${first}" ]; then
@@ -158,7 +169,13 @@ jobs:
           charts: charts/prometheus-mcp-hub charts/prometheus-mcp-spoke
 
       - name: Test template guards without schema validation
-        run: make helm-unittest-guards
+        run: |
+          set -euo pipefail
+          # Older releases bundle these tests into their helm-unittest target.
+          # Invoke each suite directly so either chart's failure stops the job.
+          for chart in ${CHARTS}; do
+            helm unittest --skip-schema-validation -f 'tests/skip-schema-validation/*_test.yaml' "$chart"
+          done
 
   kubeconform:
     name: kubeconform k8s ${{ matrix.k8s }}
