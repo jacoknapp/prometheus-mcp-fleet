@@ -3,7 +3,7 @@ module github.com/jacoknapp/prometheus-mcp-fleet
 go 1.26.0
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/google/go-cmp v0.7.0
 	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.7.0
