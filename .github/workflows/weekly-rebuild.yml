@@ -3,7 +3,9 @@
 #
 # Weekly CVE rebuild.
 #
-# Keep the release source and date. Freeze a current Go builder, refreshed
+# Keep the release version and date. The three historical releases may use
+# precisely pinned, tested compatibility backports; all other source stays at
+# the published tag. Freeze a current Go builder, refreshed
 # module files and a verified distroless runtime once for tests and both images.
 # The new binaries and SBOMs belong to the numbered rebuild only.
 #
@@ -68,6 +70,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       commit: ${{ steps.plan.outputs.commit }}
+      release_commit: ${{ steps.plan.outputs.release_commit }}
       source_date_epoch: ${{ steps.plan.outputs.source_date_epoch }}
       build_tag: ${{ steps.plan.outputs.build_tag }}
       compiler: ${{ steps.refresh.outputs.compiler }}
@@ -167,8 +170,9 @@ jobs:
           fi
 
           version="${tag#v}"
-          commit="$(git rev-list -n 1 "refs/tags/${tag}")"
-          epoch="$(git log -1 --pretty=%ct "${commit}")"
+          release_commit="$(git rev-list -n 1 "refs/tags/${tag}")"
+          commit="$(hack/weekly-source.sh "$tag" "$release_commit")"
+          epoch="$(git log -1 --pretty=%ct "${release_commit}")"
 
           # Number across both packages. Do not guess after API failure or
           # overwrite a tag after an interrupted partial publication.
@@ -201,6 +205,7 @@ jobs:
             echo "tag=${tag}"
             echo "version=${version}"
             echo "commit=${commit}"
+            echo "release_commit=${release_commit}"
             echo "source_date_epoch=${epoch}"
             echo "build_tag=${build_tag}"
           } >> "${GITHUB_OUTPUT}"
@@ -211,7 +216,8 @@ jobs:
             echo "| field | value |"
             echo "| --- | --- |"
             echo "| source tag | \`${tag}\` |"
-            echo "| source commit | \`${commit}\` |"
+            echo "| published release commit | \`${release_commit}\` |"
+            echo "| rebuilt source commit | \`${commit}\` |"
             echo "| SOURCE_DATE_EPOCH | \`${epoch}\` (unchanged from the original release) |"
             echo "| publishing as | \`${build_tag}\` |"
             echo
@@ -267,6 +273,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       revision: ${{ needs.plan.outputs.commit }}
+      release_revision: ${{ needs.plan.outputs.release_commit }}
       compiler: ${{ needs.plan.outputs.compiler }}
       modules: ${{ needs.plan.outputs.modules }}
 
@@ -274,7 +281,9 @@ jobs:
     needs: [plan]
     uses: ./.github/workflows/chart.yml
     with:
-      revision: ${{ needs.plan.outputs.commit }}
+      # The pinned compatibility commit cannot change chart files. Check the
+      # original published chart/app pair and retain both historical guards.
+      revision: ${{ needs.plan.outputs.release_commit }}
 
   scan:
     name: scan ${{ matrix.component }}
@@ -409,6 +418,7 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
             org.opencontainers.image.version=${{ needs.plan.outputs.build_tag }}
             org.opencontainers.image.revision=${{ needs.plan.outputs.commit }}
+            io.prometheus-mcp-fleet.release.revision=${{ needs.plan.outputs.release_commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             io.prometheus-mcp-fleet.modules.sha256=${{ needs.plan.outputs.modules }}
             io.prometheus-mcp-fleet.go.version=${{ needs.plan.outputs.compiler }}

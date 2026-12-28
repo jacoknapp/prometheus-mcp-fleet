@@ -14,6 +14,9 @@ on:
       revision:
         required: true
         type: string
+      release_revision:
+        type: string
+        default: ""
       compiler:
         type: string
         default: ""
@@ -299,10 +302,14 @@ jobs:
       - name: Select the compatibility baseline for a weekly rebuild
         if: inputs.modules != ''
         id: api
+        env:
+          RELEASE_REVISION: ${{ inputs.release_revision }}
         run: |
           set -euo pipefail
-          if git merge-base --is-ancestor HEAD refs/tags/v0.9.0; then
-            git merge-base --is-ancestor refs/tags/v0.1.0 HEAD
+          release="${RELEASE_REVISION:-$(git rev-parse HEAD)}"
+          git merge-base --is-ancestor "$release" HEAD
+          if git merge-base --is-ancestor "$release" refs/tags/v0.9.0; then
+            git merge-base --is-ancestor refs/tags/v0.1.0 "$release"
             baseline=$(mktemp -d)
             git archive refs/tags/v0.1.0 buf.yaml api/proto | tar -x -C "$baseline"
             echo "baseline=$baseline" >> "$GITHUB_OUTPUT"

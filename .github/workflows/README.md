@@ -29,7 +29,7 @@ not negotiable:
 | [`chart.yml`](chart.yml) | `pull_request`, `push: main` | Lints and renders every `ci/` fixture, runs Helm unit tests and template guard tests, validates against Kubernetes 1.28 / 1.31 / 1.34 with `kubeconform`, and checks chart versions and generated docs. Use `make e2e` for a live install. | none | none |
 | [`mutation.yml`](mutation.yml) | Sunday 04:00 UTC, `workflow_dispatch` | Eight parallel shards report Gremlins efficacy against per-package floors. A manual run with an explicit package list uses one job. Each shard uploads its own log. | none | none |
 | [`release.yml`](release.yml) | `push: tags v*` | GoReleaser (binaries, archives, checksums, SBOMs, source archive, GitHub Release); Trivy scans the exact amd64 and arm64 children of both OCI indexes. Once all scans pass, the workflow copies the indexes to GHCR by digest, attaches SLSA provenance, SBOM attestations and Cosign signatures, then publishes release tags after the binary and chart jobs succeed. Both charts package the release `appVersion` and the published image digests, then are pushed as OCI and Cosign-signed. Images are tagged `X.Y.Z`, `X.Y` and `latest`, with the last two reserved for non-prereleases. | `contents: write` (release only), `packages: write`, `id-token: write`, `attestations: write` | `GITHUB_TOKEN` only |
-| [`weekly-rebuild.yml`](weekly-rebuild.yml) | `schedule: 0 6 * * 1`, `workflow_dispatch` | Rebuilds the latest release tag from unchanged source onto a signature-verified upstream runtime digest shared by both scans and publishes `X.Y.Z-build.N`, after scanning all four platform images with Trivy and Grype and signing and attesting both approved indexes, and opens or updates one tracking issue when a new unfixable HIGH/CRITICAL appears | `packages: write`, `id-token: write`, `attestations: write`, `issues: write` | `GITHUB_TOKEN` only |
+| [`weekly-rebuild.yml`](weekly-rebuild.yml) | `schedule: 0 6 * * 1`, `workflow_dispatch` | Rebuilds the selected release tag (or its pinned legacy compatibility commit) onto a signature-verified upstream runtime digest shared by both scans and publishes `X.Y.Z-build.N`, after scanning all four platform images with Trivy and Grype and signing and attesting both approved indexes, and opens or updates one tracking issue when a new unfixable HIGH/CRITICAL appears | `packages: write`, `id-token: write`, `attestations: write`, `issues: write` | `GITHUB_TOKEN` only |
 | [`codeql.yml`](codeql.yml) | `pull_request`, `push: main`, weekly Tue `04:41 UTC` | CodeQL for Go with `security-extended` | `security-events: write`, `actions: read` | none |
 | [`scorecard.yml`](scorecard.yml) | `push: main`, weekly Wed `05:23 UTC`, `workflow_dispatch` | OpenSSF Scorecard, SARIF uploaded to code scanning and published to the OpenSSF API | `security-events: write`, `id-token: write`, `actions: read`, `checks/issues/pull-requests: read` | none |
 | [`stale.yml`](stale.yml) | daily `01:07 UTC`, `workflow_dispatch` | Conservative stale policy: issues 90d to stale / 30d to close, PRs 45d to stale and never auto-closed, generous exempt labels | `issues: write`, `pull-requests: write` | none |
@@ -232,9 +232,16 @@ Manual Go dependency edits take precedence.
 
 Run the [weekly rebuild](weekly-rebuild.yml) with `workflow_dispatch`. Leave
 `tag` empty to select the latest published release and `build_number` empty to
-allocate the next `X.Y.Z-build.N` across both packages. The workflow uses the
-release's source and `SOURCE_DATE_EPOCH` with one newly verified runtime base
-digest. Trivy and Grype scan the amd64 and arm64 images from each OCI archive.
+allocate the next `X.Y.Z-build.N` across both packages. The workflow uses the original release's `SOURCE_DATE_EPOCH` and selects
+source through `hack/weekly-source.sh`. For v0.1.0, v0.8.2 and v0.9.0 the
+selector pins a direct descendant containing only the existing Go lint and CRL
+test compatibility backports. It validates exact release ancestry and the two
+changed paths. Neither the immutable release tag nor chart files change.
+Both scans and source tests use the same repaired commit and refreshed modules;
+the original chart pair is checked separately. The image revision records the
+actual repaired source, and the original release revision is retained in
+`io.prometheus-mcp-fleet.release.revision`. All other releases use their tag
+commit unchanged. The workflow uses one newly verified runtime base digest. Trivy and Grype scan the amd64 and arm64 images from each OCI archive.
 After both components pass, each approved index is copied by digest with
 its original BuildKit attestations. Both indexes receive their signatures and
 attestations before the workflow attaches build tags.
